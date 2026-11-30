@@ -13,8 +13,8 @@ class MarcoFeatures(private val context: Context) {
     private val phrasesKey = "stored_phrases"
     private val qaKey = "trained_qa_pairs"
 
-    // जब यूज़र "याद रखो <सवाल>" बोलेगा, तो अगली बात को उसका जवाब मानकर सेव करेगा
-    private var pendingQuestionToTrain: String? = null
+    private var trainingStage: String = "NONE"
+    private var pendingQuestion: String? = null
 
     fun isOnline(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -49,7 +49,6 @@ class MarcoFeatures(private val context: Context) {
         prefs.edit().putString(phrasesKey, phrases.joinToString("||")).apply()
     }
 
-    // यदि बिल्कुल वही वाक्य पहले से जमा है तो सेव नहीं करेगा; नया या अलग होने पर सेव करेगा
     fun savePhraseIfNew(phrase: String): Boolean {
         val clean = phrase.trim()
         val normalized = normalizeText(clean)
@@ -66,8 +65,7 @@ class MarcoFeatures(private val context: Context) {
         return true
     }
 
-    // सवाल और जवाब की जोड़ी को लोकल मेमोरी में सेव करना
-    fun trainPair(question: String, answer: String): Boolean {
+    fun trainQuestionAnswer(question: String, answer: String): Boolean {
         val qNorm = normalizeText(question)
         val aClean = answer.trim()
         if (qNorm.isEmpty() || aClean.isEmpty()) return false
@@ -79,7 +77,6 @@ class MarcoFeatures(private val context: Context) {
         return true
     }
 
-    // लोकल मेमोरी से सीधा या मिलता-जुलता जवाब ढूँढना
     private fun findTrainedAnswer(normalizedInput: String): String? {
         val entries = prefs.getStringSet(qaKey, emptySet()) ?: return null
         val pairs = entries.mapNotNull { entry ->
@@ -90,13 +87,9 @@ class MarcoFeatures(private val context: Context) {
             if (q.isNotBlank() && a.isNotBlank()) q to a else null
         }
 
-        // 1. सीधा मेल
         pairs.firstOrNull { it.first == normalizedInput }?.let { return it.second }
-
-        // 2. वाक्य के अंदर सेव किया हुआ सवाल मौजूद हो (जैसे "हेलो तुम कैसे हो" में "तुम कैसे हो")
         pairs.firstOrNull { normalizedInput.contains(it.first) }?.let { return it.second }
 
-        // 3. शब्दों के मेल के आधार पर सबसे करीबी जवाब
         val inputTokens = tokensOf(normalizedInput)
         if (inputTokens.isEmpty()) return null
 
@@ -116,6 +109,43 @@ class MarcoFeatures(private val context: Context) {
         return bestAnswer
     }
 
+    // बाद में कभी भी "<सवाल> का उत्तर है <जवाब>" बोलकर उत्तर जोड़ने की जाँच
+    private fun parseLateAnswer(raw: String): Pair<String, String>? {
+        val regex = Regex(
+            pattern = "^(?:marco[,\\s]+|marko[,\\s]+)?(.+?)\\s+(?:ka uttar hai|ka jawab hai|ka answer hai)\\s+(.+)$",
+            options = setOf(RegexOption.IGNORE_CASE)
+        )
+        val match = regex.find(raw.trim()) ?: return null
+        val q = match.groupValues[1].trim()
+        val a = match.groupValues[2].trim()
+        if (q.isEmpty() || a.isEmpty()) return null
+        return q to a
+    }
+
+    private fun isQuestionPrompt(norm: String): Boolean {
+        val triggers = listOf(
+            "marco yeh tumhare liye sawal hai",
+            "marco yeh sawal hai",
+            "marco yeh sawal hai yaad rakhna",
+            "marco yeh sawal hai yaad rakho",
+            "marco yeh tumhare liye sawal hai yaad rakhna",
+            "marco yeh tumhare liye sawal hai yaad rakho",
+            "marco yeh yaad rakho",
+            "marco yeh yaad rakhna",
+            "yeh tumhare liye sawal hai",
+            "yeh sawal hai",
+            "marko yeh tumhare liye sawal hai",
+            "marko yeh sawal hai",
+            "marko yeh sawal hai yaad rakhna",
+            "marko yeh sawal hai yaad rakho",
+            "marko yeh tumhare liye sawal hai yaad rakhna",
+            "marko yeh tumhare liye sawal hai yaad rakho",
+            "marko yeh yaad rakho",
+            "marko yeh yaad rakhna"
+        )
+        return triggers.any { norm == it || norm.startsWith("$it ") }
+    }
+
     fun handleCommand(rawCommand: String): String {
         val cleanInput = rawCommand.trim()
         val normalized = normalizeText(cleanInput)
@@ -123,42 +153,47 @@ class MarcoFeatures(private val context: Context) {
             return "Sir, the answer to what you just said is not available with us right now."
         }
 
-        // हर नई बात को लोकल मेमोरी में जांचें (सेम है तो सेव नहीं, नया/अलग है तो सेव)
+        // बाद में कभी भी उत्तर जोड़ने का तरीका: "<सवाल> का उत्तर है <जवाब>"
+        val lateAnswer = parseLateAnswer(cleanInput)
+        if (lateAnswer != null) {
+            val (targetQ, targetA) = lateAnswer
+            savePhraseIfNew(targetQ)
+            savePhraseIfNew(targetA)
+            trainQuestionAnswer(targetQ, targetA)
+            return "Yes sir, done. I will remember this answer for your question."
+        }
+
+        // उसी वक़्त अगली बारी में उत्तर बोलने पर
+        if (trainingStage == "WAITING_ANSWER" && pendingQuestion != null) {
+            val q = pendingQuestion!!
+            pendingQuestion = null
+            trainingStage = "NONE"
+            trainQuestionAnswer(q, cleanInput)
+            savePhraseIfNew(cleanInput)
+            return "Yes sir, done. I will remember this answer for your question."
+        }
+
+        // सवाल सेव करने की बारी
+        if (trainingStage == "WAITING_QUESTION") {
+            if (isQuestionPrompt(normalized)) {
+                return "Yes sir, done. I will remember this as a question."
+            }
+            pendingQuestion = cleanInput
+            trainingStage = "WAITING_ANSWER"
+            savePhraseIfNew(cleanInput)
+            trainQuestionAnswer(cleanInput, cleanInput)
+            return "Yes sir, done. I will remember this as a question."
+        }
+
+        // ट्रेनिंग शुरू करने वाले वाक्य
+        if (isQuestionPrompt(normalized)) {
+            trainingStage = "WAITING_QUESTION"
+            pendingQuestion = null
+            return "Yes sir, please tell me the question."
+        }
+
         savePhraseIfNew(cleanInput)
 
-        // यदि पिछली बार "याद रखो <सवाल>" कहा गया था, तो यह वाक्य उसका जवाब सेव कर लेगा
-        val waitingQuestion = pendingQuestionToTrain
-        if (waitingQuestion != null) {
-            pendingQuestionToTrain = null
-            trainPair(waitingQuestion, cleanInput)
-            return "Trained, sir. Saved answer for '$waitingQuestion'."
-        }
-
-        // एक ही वाक्य में "train <सवाल> -> <जवाब>" या "teach <सवाल> is <जवाब>" पैटर्न
-        if (normalized.startsWith("train ") && "->" in cleanInput) {
-            val parts = cleanInput.removePrefix("train ").removePrefix("Train ").split("->", limit = 2)
-            if (parts.size == 2) {
-                val q = parts[0].trim()
-                val a = parts[1].trim()
-                if (q.isNotEmpty() && a.isNotEmpty()) {
-                    trainPair(q, a)
-                    return "Trained, sir. I will remember the answer for '$q'."
-                }
-            }
-        }
-
-        // दो चरणों में ट्रेनिंग शुरू करना: "remember <सवाल>" या "learn <सवाल>"
-        if (normalized.startsWith("remember ") || normalized.startsWith("learn ")) {
-            val targetQ = cleanInput
-                .replaceFirst(Regex("^(remember|learn)\\s+", RegexOption.IGNORE_CASE), "")
-                .trim()
-            if (targetQ.isNotEmpty()) {
-                pendingQuestionToTrain = targetQ
-                return "Okay sir, what should I answer for '$targetQ'?"
-            }
-        }
-
-        // 1. ट्रेन की हुई लोकल मेमोरी से जवाब ढूँढें
         val trainedReply = findTrainedAnswer(normalized)
         if (trainedReply != null) {
             return trainedReply
@@ -166,7 +201,6 @@ class MarcoFeatures(private val context: Context) {
 
         val online = isOnline()
 
-        // 2. बुनियादी कमांड्स (ऑफ़लाइन व ऑनलाइन दोनों में)
         return when {
             "hello" in normalized || "hi" in normalized || "marco" in normalized -> {
                 if (online) {
