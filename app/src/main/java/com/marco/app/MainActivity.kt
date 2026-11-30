@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -31,6 +32,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var isTtsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
+    private var isSpeaking = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -59,12 +61,37 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("en", "IN")
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    isSpeaking = true
+                    runOnUiThread {
+                        statusText.text = "Marco is speaking..."
+                    }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    isSpeaking = false
+                    runOnUiThread {
+                        checkMicAndListen()
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    isSpeaking = false
+                    runOnUiThread {
+                        checkMicAndListen()
+                    }
+                }
+            })
+
             isTtsReady = true
-            val welcome = "Hello Aamir Hussain, Marco is ready."
+            val modeLabel = if (features.isOnline()) "online" else "offline"
+            val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
             addChatBubble(welcome, isUser = false)
             speakAndThenListen(welcome)
         } else {
-            statusText.text = "Marco is listening"
+            statusText.text = "Listening to you..."
             checkMicAndListen()
         }
     }
@@ -78,11 +105,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     isListening = true
-                    statusText.text = "Listening to you..."
+                    val modeText = if (features.isOnline()) "Online" else "Offline"
+                    statusText.text = "Listening ($modeText)..."
                 }
 
                 override fun onBeginningOfSpeech() {
-                    statusText.text = "Hearing..."
+                    statusText.text = "Hearing you..."
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -96,8 +124,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 override fun onError(error: Int) {
                     isListening = false
-                    statusText.text = "Listening to you..."
-                    chatContainer.postDelayed({ startListeningTurn() }, 700)
+                    if (!isSpeaking) {
+                        chatContainer.postDelayed({ startListeningTurn() }, 650)
+                    }
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -106,7 +135,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val heardText = matches?.firstOrNull()?.trim().orEmpty()
                     if (heardText.isNotEmpty()) {
                         processUserSpeech(heardText)
-                    } else {
+                    } else if (!isSpeaking) {
                         startListeningTurn()
                     }
                 }
@@ -119,6 +148,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun checkMicAndListen() {
+        if (isSpeaking) return
         val granted = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -132,7 +162,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startListeningTurn() {
-        if (isListening || speechRecognizer == null) return
+        if (isListening || isSpeaking || speechRecognizer == null) return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
@@ -147,7 +177,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun processUserSpeech(userText: String) {
         addChatBubble(userText, isUser = true)
-        statusText.text = "Marco is replying..."
+        statusText.text = "Checking local memory..."
         val reply = features.handleCommand(userText)
         addChatBubble(reply, isUser = false)
         speakAndThenListen(reply)
@@ -158,13 +188,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             checkMicAndListen()
             return
         }
+        isSpeaking = true
         statusText.text = "Marco is speaking..."
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "marco_utterance_id")
-        // बोलने के बाद सुनने की बारी को सुचारू रूप से वापस माइक पर लाने के लिए छोटा अंतराल
-        val delayMs = (text.length * 65L).coerceIn(1200L, 6000L)
-        chatContainer.postDelayed({
-            checkMicAndListen()
-        }, delayMs)
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "marco_turn")
+        }
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "marco_turn")
     }
 
     private fun addChatBubble(message: String, isUser: Boolean) {
@@ -211,6 +240,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        isSpeaking = false
+        isListening = false
         speechRecognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
