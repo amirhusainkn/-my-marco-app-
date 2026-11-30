@@ -3,6 +3,8 @@ package com.marco.app
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -10,6 +12,7 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.reflect.Proxy
 import java.util.zip.ZipInputStream
 
 class MarcoListener(
@@ -17,11 +20,11 @@ class MarcoListener(
     private val onStatus: (String) -> Unit,
     private val onResult: (String) -> Unit
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var isPaused = false
 
-    // Vosk लाइब्रेरी/मॉडल के लिए रिफ़्लेक्शन आधारित सुरक्षित सपोर्ट (ताकि लाइब्रेरी या मॉडल न होने पर भी क्रैश न हो)
     private var voskModel: Any? = null
     private var voskSpeechService: Any? = null
     private var voskReady = false
@@ -33,7 +36,7 @@ class MarcoListener(
         }
     }
 
-    private fun findModelDirInAssets(): String? {
+    private fun findModelEntryInAssets(): String? {
         return try {
             val entries = context.assets.list("") ?: return null
             entries.firstOrNull { name ->
@@ -63,7 +66,7 @@ class MarcoListener(
         }
     }
 
-    private fun unzipIfNeeded(zipFile: File, targetDir: File) {
+    private fun unzipArchive(zipFile: File, targetDir: File) {
         targetDir.mkdirs()
         ZipInputStream(zipFile.inputStream()).use { zis ->
             var entry = zis.nextEntry
@@ -83,41 +86,39 @@ class MarcoListener(
         }
     }
 
+    private fun isValidModelFolder(dir: File): Boolean {
+        return dir.isDirectory && (File(dir, "am").exists() || File(dir, "conf").exists())
+    }
+
     private fun prepareLocalModelPath(): String? {
-        // 1. पहले से एक्सट्रैक्टेड मॉडल फ़ोल्डर जांचें
         val modelsRoot = File(context.filesDir, "vosk_models")
         if (modelsRoot.exists()) {
-            modelsRoot.listFiles()?.firstOrNull { it.isDirectory && File(it, "am").exists() }?.let {
-                return it.absolutePath
-            }
-            modelsRoot.walkTopDown().firstOrNull { it.isDirectory && File(it, "am").exists() }?.let {
+            modelsRoot.walkTopDown().firstOrNull { isValidModelFolder(it) }?.let {
                 return it.absolutePath
             }
         }
 
-        // 2. assets में फ़ोल्डर या .zip मॉडल देखें
-        val assetName = findModelDirInAssets() ?: return null
+        val assetName = findModelEntryInAssets() ?: return null
         val targetBase = File(modelsRoot, assetName.removeSuffix(".zip"))
+
         try {
             if (assetName.endsWith(".zip", ignoreCase = true)) {
                 val tempZip = File(context.cacheDir, assetName)
                 context.assets.open(assetName).use { input ->
                     FileOutputStream(tempZip).use { output -> input.copyTo(output) }
                 }
-                unzipIfNeeded(tempZip, targetBase)
+                unzipArchive(tempZip, targetBase)
                 tempZip.delete()
             } else {
                 copyAssetDirRecursively(assetName, targetBase)
             }
         } catch (e: IOException) {
-            Log.e("MarcoListener", "Model copy error", e)
+            Log.e("MarcoListener", "Failed to prepare Vosk model", e)
             return null
         }
 
-        val actualDir = targetBase.walkTopDown()
-            .firstOrNull { it.isDirectory && File(it, "am").exists() }
-            ?: targetBase
-        return actualDir.absolutePath
+        val resolvedDir = targetBase.walkTopDown().firstOrNull { isValidModelFolder(it) } ?: targetBase
+        return resolvedDir.absolutePath
     }
 
     private fun initVoskIfAvailable() {
@@ -127,10 +128,11 @@ class MarcoListener(
             val constructor = modelClass.getConstructor(String::class.java)
             voskModel = constructor.newInstance(modelPath)
             voskReady = true
-            Log.d("MarcoListener", "Vosk offline model loaded from: $modelPath")
-        } catch (_: Throwable) {
+            Log.d("MarcoListener", "Vosk model loaded: $modelPath")
+        } catch (t: Throwable) {
             voskReady = false
             voskModel = null
+            Log.w("MarcoListener", "Vosk not active yet, using system fallback: ${t.message}")
         }
     }
 
@@ -161,9 +163,7 @@ class MarcoListener(
                 override fun onError(error: Int) {
                     isListening = false
                     if (!isPaused) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            startListening()
-                        }, 650)
+                        mainHandler.postDelayed({ startListening() }, 650)
                     }
                 }
 
@@ -195,39 +195,24 @@ class MarcoListener(
             val serviceClass = Class.forName("org.vosk.android.SpeechService")
             val listenerInterface = Class.forName("org.vosk.android.RecognitionListener")
 
-            val proxyListener = java.lang.reflect.Proxy.newProxyInstance(
+            val proxyListener = Proxy.newProxyInstance(
                 listenerInterface.classLoader,
                 arrayOf(listenerInterface)
             ) { _, method, args ->
                 when (method.name) {
-                    "onResult" -> {
+                    "onResult", "onFinalResult" -> {
                         val jsonText = args?.firstOrNull()?.toString().orEmpty()
                         val text = extractVoskText(jsonText, "text")
                         if (text.isNotEmpty() && !isPaused) {
                             stopVoskService()
                             isListening = false
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                onResult(text)
-                            }
-                        }
-                    }
-                    "onFinalResult" -> {
-                        val jsonText = args?.firstOrNull()?.toString().orEmpty()
-                        val text = extractVoskText(jsonText, "text")
-                        if (text.isNotEmpty() && !isPaused) {
-                            stopVoskService()
-                            isListening = false
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                onResult(text)
-                            }
+                            mainHandler.post { onResult(text) }
                         }
                     }
                     "onError" -> {
                         isListening = false
                         if (!isPaused) {
-                            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                                startListening()
-                            }, 700)
+                            mainHandler.postDelayed({ startListening() }, 700)
                         }
                     }
                 }
@@ -243,7 +228,8 @@ class MarcoListener(
             isListening = true
             onStatus("Listening (Offline Vosk)...")
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w("MarcoListener", "Vosk start failed: ${t.message}")
             false
         }
     }
@@ -306,4 +292,3 @@ class MarcoListener(
         speechRecognizer = null
     }
 }
-
