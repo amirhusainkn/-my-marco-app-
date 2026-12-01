@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="marco_yellow_bg">#FFF9C4</color>
+    <color name="marco_yellow_primary">#FFD600</color>
+    <color name="marco_yellow_dark">#FBC02D</color>
+    <color name="marco_ink">#1A1A1A</color>
+    <color name="marco_white">#FFFFFF</color>
+</resources>
