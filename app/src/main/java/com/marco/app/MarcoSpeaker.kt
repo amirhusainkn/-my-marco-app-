@@ -115,10 +115,7 @@ class MarcoSpeaker(
 
             if (index < chunks.lastIndex) {
                 val pauseId = "marco_pause_$index"
-                val pauseParams = Bundle().apply {
-                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, pauseId)
-                }
-                engine.playSilentUtterance(250L, TextToSpeech.QUEUE_ADD, pauseParams)
+                engine.playSilentUtterance(250L, TextToSpeech.QUEUE_ADD, pauseId)
             }
         }
     }
