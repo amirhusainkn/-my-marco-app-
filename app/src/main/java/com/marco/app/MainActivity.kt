@@ -51,27 +51,38 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { statusText.text = status }
             },
             onResult = { heardText ->
-                runOnUiThread { processUserSpeech(heardText) }
+                runOnUiThread {
+                    if (heardText.isNotBlank()) {
+                        processUserSpeech(heardText)
+                    }
+                }
             }
         )
 
         speaker = MarcoSpeaker(
             context = this,
             onReady = {
-                if (!welcomeSpoken) {
-                    welcomeSpoken = true
-                    val modeLabel = if (features.isOnline()) "online" else "offline"
-                    val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
-                    addChatBubble(welcome, isUser = false)
-                    speaker.speak(welcome)
+                runOnUiThread {
+                    if (!welcomeSpoken) {
+                        welcomeSpoken = true
+                        listener.pauseListening()
+                        val modeLabel = if (features.isOnline()) "online" else "offline"
+                        val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
+                        addChatBubble(welcome, isUser = false)
+                        speaker.speak(welcome)
+                    }
                 }
             },
             onStartSpeaking = {
-                listener.pauseListening()
-                statusText.text = "Marco is speaking..."
+                runOnUiThread {
+                    listener.pauseListening()
+                    statusText.text = "Marco is speaking..."
+                }
             },
             onDoneSpeaking = {
-                checkMicAndListen()
+                runOnUiThread {
+                    checkMicAndListen()
+                }
             }
         )
     }
