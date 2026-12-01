@@ -31,4 +31,9 @@ jobs:
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
-        
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: marco-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
