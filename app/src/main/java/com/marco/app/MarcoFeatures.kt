@@ -235,7 +235,7 @@ class MarcoFeatures(private val context: Context) {
         return text.trim()
             .replace(
                 Regex(
-                    "(?:[,\\s]+)?(?:waqt aane par iska jawab batana|waqt aane par iska جواب batana|waqt aane par jawab batana|वक्त आने पर इसे इसका जवाब बताना|वक़्त आने पर इसे इसका जवाब बताना|वक्त आने पर इसका जवाब बताना|वक़्त आने पर इसका जवाब बताना|वक्त आने पर जवाब बताना|वक़्त आने पर जवाब बताना)$",
+                    "(?:[,\\s]+)?(?:waqt aane par iska jawab batana|waqt aane par jawab batana|वक्त आने पर इसे इसका जवाब बताना|वक़्त आने पर इसे इसका जवाब बताना|वक्त आने पर इसका जवाब बताना|वक़्त आने पर इसका जवाब बताना|वक्त आने पर जवाब बताना|वक़्त आने पर जवाब बताना)$",
                     RegexOption.IGNORE_CASE
                 ),
                 ""
@@ -476,4 +476,5 @@ class MarcoFeatures(private val context: Context) {
                 if (foundPair != null) {
                     lastPresentedQaPair = foundPair
                     foundPair.second
-             
+                } else {
+                   
