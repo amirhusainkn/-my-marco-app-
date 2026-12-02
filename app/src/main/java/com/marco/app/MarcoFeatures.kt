@@ -792,12 +792,11 @@ private fun saveTrainedQaPairs() {
     }
 
     private fun handleWaitingChoiceReply(normalized: String, rawClean: String): String? {
-        if (waitingChoiceAction == null) return null
-        val act = waitingChoiceAction!!
-        val rawQ = waitingChoiceRawQuery
-        waitingChoiceAction = null
-        waitingChoiceRawQuery = null
-
+    val act = awaitingChoiceAction ?: return null
+    val rawQ = awaitingChoiceRawQuery
+    awaitingChoiceAction = null
+    awaitingChoiceRawQuery = null
+    
         val isChoiceTwo = "दो" in normalized || "2" in normalized || "दूसरा" in normalized ||
             "सेव" in normalized || "save" in normalized || "याद" in normalized || "yaad" in normalized
         if (isChoiceTwo && !rawQ.isNullOrBlank()) {
@@ -819,8 +818,8 @@ private fun saveTrainedQaPairs() {
     }
 
     private fun askWaitingChoice(action: String, rawQuery: String): String {
-        waitingChoiceAction = action
-        waitingChoiceRawQuery = rawQuery
+        awaitingChoiceAction = action
+        awaitingChoiceRawQuery = rawQuery 
         return "सर, अभी एक सवाल का जवाब बाकी था। बताइए—1. यह काम करूँ, या 2. इसे सेव करूँ?"
     }
     
