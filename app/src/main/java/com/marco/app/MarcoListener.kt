@@ -24,6 +24,8 @@ class MarcoListener(
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var isPaused = false
+    private var errorRetryCount = 0
+    private var hasSignaledHearing = false
 
     private var voskModel: Any? = null
     private var voskSpeechService: Any? = null
@@ -33,6 +35,18 @@ class MarcoListener(
         initVoskIfAvailable()
         if (!voskReady) {
             initSystemRecognizer()
+        }
+    }
+
+    private fun postStatus(status: String) {
+        mainHandler.post {
+            onStatus(status)
+        }
+    }
+
+    private fun postResult(text: String) {
+        mainHandler.post {
+            onResult(text)
         }
     }
 
@@ -136,20 +150,41 @@ class MarcoListener(
         }
     }
 
+    private fun scheduleRetryAfterError() {
+        mainHandler.removeCallbacksAndMessages(null)
+        if (isPaused) {
+            postStatus("Paused")
+            return
+        }
+        errorRetryCount = (errorRetryCount + 1).coerceAtMost(5)
+        val delayMs = (errorRetryCount * 1000L).coerceIn(1200L, 4500L)
+        postStatus("Listening to you...")
+        mainHandler.postDelayed({
+            if (!isPaused && !isListening) {
+                startListening()
+            }
+        }, delayMs)
+    }
+
     private fun initSystemRecognizer() {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onStatus("Voice recognizer unavailable")
+            postStatus("Voice recognizer unavailable")
             return
         }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     isListening = true
-                    onStatus("Listening to you...")
+                    hasSignaledHearing = false
+                    errorRetryCount = 0
+                    postStatus("Listening to you...")
                 }
 
                 override fun onBeginningOfSpeech() {
-                    onStatus("Hearing you...")
+                    if (!hasSignaledHearing) {
+                        hasSignaledHearing = true
+                        postStatus("Hearing you...")
+                    }
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -157,28 +192,37 @@ class MarcoListener(
 
                 override fun onEndOfSpeech() {
                     isListening = false
-                    onStatus("Thinking...")
+                    postStatus("Thinking...")
                 }
 
                 override fun onError(error: Int) {
                     isListening = false
-                    if (!isPaused) {
-                        mainHandler.postDelayed({ startListening() }, 650)
-                    }
+                    hasSignaledHearing = false
+                    scheduleRetryAfterError()
                 }
 
                 override fun onResults(results: Bundle?) {
                     isListening = false
+                    hasSignaledHearing = false
+                    errorRetryCount = 0
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val heard = matches?.firstOrNull()?.trim().orEmpty()
                     if (heard.isNotEmpty() && !isPaused) {
-                        onResult(heard)
+                        postResult(heard)
                     } else if (!isPaused) {
-                        startListening()
+                        mainHandler.postDelayed({ startListening() }, 900)
                     }
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partial = matches?.firstOrNull()?.trim().orEmpty()
+                    if (partial.isNotEmpty() && !hasSignaledHearing) {
+                        hasSignaledHearing = true
+                        postStatus("Hearing you...")
+                    }
+                }
+
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         }
@@ -187,6 +231,7 @@ class MarcoListener(
     private fun startVoskListening(): Boolean {
         val model = voskModel ?: return false
         return try {
+            mainHandler.removeCallbacksAndMessages(null)
             stopVoskService()
             val recClass = Class.forName("org.vosk.Recognizer")
             val recCtor = recClass.getConstructor(model.javaClass, Float::class.javaPrimitiveType)
@@ -195,25 +240,38 @@ class MarcoListener(
             val serviceClass = Class.forName("org.vosk.android.SpeechService")
             val listenerInterface = Class.forName("org.vosk.android.RecognitionListener")
 
+            hasSignaledHearing = false
+
             val proxyListener = Proxy.newProxyInstance(
                 listenerInterface.classLoader,
                 arrayOf(listenerInterface)
             ) { _, method, args ->
                 when (method.name) {
+                    "onPartialResult" -> {
+                        val jsonText = args?.firstOrNull()?.toString().orEmpty()
+                        val partial = extractVoskText(jsonText, "partial")
+                        if (partial.isNotEmpty() && !isPaused && !hasSignaledHearing) {
+                            hasSignaledHearing = true
+                            postStatus("Hearing you...")
+                        }
+                    }
                     "onResult", "onFinalResult" -> {
                         val jsonText = args?.firstOrNull()?.toString().orEmpty()
                         val text = extractVoskText(jsonText, "text")
                         if (text.isNotEmpty() && !isPaused) {
                             stopVoskService()
                             isListening = false
-                            mainHandler.post { onResult(text) }
+                            hasSignaledHearing = false
+                            errorRetryCount = 0
+                            postStatus("Thinking...")
+                            postResult(text)
                         }
                     }
                     "onError" -> {
+                        stopVoskService()
                         isListening = false
-                        if (!isPaused) {
-                            mainHandler.postDelayed({ startListening() }, 700)
-                        }
+                        hasSignaledHearing = false
+                        scheduleRetryAfterError()
                     }
                 }
                 null
@@ -226,10 +284,12 @@ class MarcoListener(
 
             voskSpeechService = service
             isListening = true
-            onStatus("Listening (Offline Vosk)...")
+            errorRetryCount = 0
+            postStatus("Listening (Offline Vosk)...")
             true
         } catch (t: Throwable) {
             Log.w("MarcoListener", "Vosk start failed: ${t.message}")
+            isListening = false
             false
         }
     }
@@ -266,18 +326,22 @@ class MarcoListener(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
         try {
+            mainHandler.removeCallbacksAndMessages(null)
             speechRecognizer?.startListening(intent)
         } catch (_: Exception) {
-            onStatus("Ready")
+            isListening = false
+            postStatus("Ready")
         }
     }
 
     fun pauseListening() {
         isPaused = true
         isListening = false
+        hasSignaledHearing = false
+        mainHandler.removeCallbacksAndMessages(null)
         stopVoskService()
         try {
             speechRecognizer?.stopListening()
