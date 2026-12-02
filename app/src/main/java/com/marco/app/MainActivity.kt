@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -23,22 +25,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speaker: MarcoSpeaker
     private lateinit var listener: MarcoListener
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var welcomeSpoken = false
+    private var welcomeScheduled = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         try {
             if (granted) {
+                sayAndShow("Microphone active hai, sir.")
                 if (::listener.isInitialized) {
                     listener.startListening()
                 }
             } else {
                 statusText.text = "Microphone permission needed"
-                addChatBubble("Sir, please allow microphone permission so I can listen.", isUser = false)
+                sayAndShow("Sir, microphone permission zaroori hai taaki main aapki awaaz sun sakoon.")
             }
         } catch (e: Exception) {
             statusText.text = "Mic error: ${e.message}"
+            sayAndShow("Sir, microphone shuru karne mein problem aayi hai.")
         }
     }
 
@@ -64,8 +70,12 @@ class MainActivity : AppCompatActivity() {
                 },
                 onResult = { heardText ->
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed && heardText.isNotBlank()) {
-                            processUserSpeech(heardText)
+                        if (!isFinishing && !isDestroyed) {
+                            if (heardText.isNotBlank()) {
+                                processUserSpeech(heardText)
+                            } else {
+                                sayAndShow("Sir, kuch samajh nahi aaya. Dobara boliye.")
+                            }
                         }
                     }
                 }
@@ -75,20 +85,21 @@ class MainActivity : AppCompatActivity() {
                 context = this,
                 onReady = {
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed && !welcomeSpoken) {
-                            welcomeSpoken = true
-                            try {
-                                listener.pauseListening()
-                            } catch (_: Exception) {
-                            }
-                            val modeLabel = try {
-                                if (features.isOnline()) "online" else "offline"
-                            } catch (_: Exception) {
-                                "offline"
-                            }
-                            val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
-                            addChatBubble(welcome, isUser = false)
-                            speaker.speak(welcome)
+                        if (!isFinishing && !isDestroyed && !welcomeSpoken && !welcomeScheduled) {
+                            welcomeScheduled = true
+                            mainHandler.postDelayed({
+                                if (!isFinishing && !isDestroyed && !welcomeSpoken) {
+                                    welcomeSpoken = true
+                                    try {
+                                        if (::listener.isInitialized) {
+                                            listener.pauseListening()
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                    val welcome = "Sir, I'm Marco. Sabhi system active hain."
+                                    sayAndShow(welcome)
+                                }
+                            }, 1000L)
                         }
                     }
                 },
@@ -96,7 +107,9 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
                             try {
-                                listener.pauseListening()
+                                if (::listener.isInitialized) {
+                                    listener.pauseListening()
+                                }
                             } catch (_: Exception) {
                             }
                             statusText.text = "Marco is speaking..."
@@ -114,6 +127,27 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             statusText.text = "Startup issue: ${e.message}"
             addChatBubble("Startup error: ${e.localizedMessage ?: e.message}", isUser = false)
+        }
+    }
+
+    private fun sayAndShow(message: String) {
+        try {
+            if (::listener.isInitialized) {
+                listener.pauseListening()
+            }
+        } catch (_: Exception) {
+        }
+
+        addChatBubble(message, isUser = false)
+
+        try {
+            if (::speaker.isInitialized) {
+                speaker.speak(message)
+            } else {
+                checkMicAndListen()
+            }
+        } catch (_: Exception) {
+            checkMicAndListen()
         }
     }
 
@@ -143,11 +177,21 @@ class MainActivity : AppCompatActivity() {
             }
             addChatBubble(userText, isUser = true)
             statusText.text = "Checking local memory..."
-            val reply = features.handleCommand(userText)
-            addChatBubble(reply, isUser = false)
-            if (::speaker.isInitialized) {
-                speaker.speak(reply)
+
+            val reply = try {
+                val rawReply = features.handleCommand(userText)
+                if (rawReply.isBlank()) {
+                    "Sir, is command ka koi jawab nahi mila."
+                } else {
+                    rawReply
+                }
+            } catch (_: SecurityException) {
+                "Sir, network state ki permission nahi mili hai."
+            } catch (e: Exception) {
+                "Reply error: ${e.localizedMessage ?: e.message}"
             }
+
+            sayAndShow(reply)
         } catch (e: Exception) {
             statusText.text = "Reply error: ${e.message}"
         }
@@ -197,6 +241,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             if (::listener.isInitialized) {
                 listener.destroy()
