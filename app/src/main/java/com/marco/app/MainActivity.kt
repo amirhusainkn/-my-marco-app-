@@ -28,11 +28,17 @@ class MainActivity : AppCompatActivity() {
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            listener.startListening()
-        } else {
-            statusText.text = "Microphone permission needed"
-            addChatBubble("Sir, please allow microphone permission so I can listen.", isUser = false)
+        try {
+            if (granted) {
+                if (::listener.isInitialized) {
+                    listener.startListening()
+                }
+            } else {
+                statusText.text = "Microphone permission needed"
+                addChatBubble("Sir, please allow microphone permission so I can listen.", isUser = false)
+            }
+        } catch (e: Exception) {
+            statusText.text = "Mic error: ${e.message}"
         }
     }
 
@@ -43,70 +49,108 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
         chatScrollView = findViewById(R.id.chatScrollView)
         chatContainer = findViewById(R.id.chatContainer)
-        features = MarcoFeatures(this)
 
-        listener = MarcoListener(
-            context = this,
-            onStatus = { status ->
-                runOnUiThread { statusText.text = status }
-            },
-            onResult = { heardText ->
-                runOnUiThread {
-                    if (heardText.isNotBlank()) {
-                        processUserSpeech(heardText)
+        try {
+            features = MarcoFeatures(this)
+
+            listener = MarcoListener(
+                context = this,
+                onStatus = { status ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            statusText.text = status
+                        }
+                    }
+                },
+                onResult = { heardText ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && heardText.isNotBlank()) {
+                            processUserSpeech(heardText)
+                        }
                     }
                 }
-            }
-        )
+            )
 
-        speaker = MarcoSpeaker(
-            context = this,
-            onReady = {
-                runOnUiThread {
-                    if (!welcomeSpoken) {
-                        welcomeSpoken = true
-                        listener.pauseListening()
-                        val modeLabel = if (features.isOnline()) "online" else "offline"
-                        val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
-                        addChatBubble(welcome, isUser = false)
-                        speaker.speak(welcome)
+            speaker = MarcoSpeaker(
+                context = this,
+                onReady = {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && !welcomeSpoken) {
+                            welcomeSpoken = true
+                            try {
+                                listener.pauseListening()
+                            } catch (_: Exception) {
+                            }
+                            val modeLabel = try {
+                                if (features.isOnline()) "online" else "offline"
+                            } catch (_: Exception) {
+                                "offline"
+                            }
+                            val welcome = "Hello Aamir Hussain, Marco is $modeLabel and ready."
+                            addChatBubble(welcome, isUser = false)
+                            speaker.speak(welcome)
+                        }
+                    }
+                },
+                onStartSpeaking = {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            try {
+                                listener.pauseListening()
+                            } catch (_: Exception) {
+                            }
+                            statusText.text = "Marco is speaking..."
+                        }
+                    }
+                },
+                onDoneSpeaking = {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            checkMicAndListen()
+                        }
                     }
                 }
-            },
-            onStartSpeaking = {
-                runOnUiThread {
-                    listener.pauseListening()
-                    statusText.text = "Marco is speaking..."
-                }
-            },
-            onDoneSpeaking = {
-                runOnUiThread {
-                    checkMicAndListen()
-                }
-            }
-        )
+            )
+        } catch (e: Exception) {
+            statusText.text = "Startup issue: ${e.message}"
+            addChatBubble("Startup error: ${e.localizedMessage ?: e.message}", isUser = false)
+        }
     }
 
     private fun checkMicAndListen() {
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+        try {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
 
-        if (granted) {
-            listener.startListening()
-        } else {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            if (granted) {
+                if (::listener.isInitialized) {
+                    listener.startListening()
+                }
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } catch (e: Exception) {
+            statusText.text = "Mic check error: ${e.message}"
         }
     }
 
     private fun processUserSpeech(userText: String) {
-        listener.pauseListening()
-        addChatBubble(userText, isUser = true)
-        statusText.text = "Checking local memory..."
-        val reply = features.handleCommand(userText)
-        addChatBubble(reply, isUser = false)
-        speaker.speak(reply)
+        try {
+            if (::listener.isInitialized) {
+                listener.pauseListening()
+            }
+            addChatBubble(userText, isUser = true)
+            statusText.text = "Checking local memory..."
+            val reply = features.handleCommand(userText)
+            addChatBubble(reply, isUser = false)
+            if (::speaker.isInitialized) {
+                speaker.speak(reply)
+            }
+        } catch (e: Exception) {
+            statusText.text = "Reply error: ${e.message}"
+        }
     }
 
     private fun addChatBubble(message: String, isUser: Boolean) {
@@ -153,8 +197,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        listener.destroy()
-        speaker.shutdown()
+        try {
+            if (::listener.isInitialized) {
+                listener.destroy()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (::speaker.isInitialized) {
+                speaker.shutdown()
+            }
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 }
