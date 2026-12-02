@@ -30,7 +30,7 @@ jobs:
           chmod +x ./gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug --continue --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
