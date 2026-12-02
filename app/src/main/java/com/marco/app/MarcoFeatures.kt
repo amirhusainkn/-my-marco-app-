@@ -1,8 +1,8 @@
 package com.marco.app
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.os.Environment
+import android.os.StatFs
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,6 +20,9 @@ class MarcoFeatures(private val context: Context) {
 
     private var deferredAction: String? = null
     private var deferredRawQuery: String? = null
+    private var heldPendingAction: String? = null
+    private var heldPendingRawQuery: String? = null
+    private var awaitingWaitingChoice: Boolean = false
 
     private var awaitingDeleteConfirmation: Boolean = false
     private var candidateDeleteQaPair: Pair<String, String>? = null
@@ -83,13 +86,7 @@ class MarcoFeatures(private val context: Context) {
         "मार्को तुम कैसे हो", "kaise ho", "kaise hain", "kya haal", "theek ho"
     )
 
-    fun isOnline(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
+    fun isOffline(): Boolean = true
 
     private fun normalizeText(text: String): String {
         return text.trim()
@@ -176,6 +173,123 @@ class MarcoFeatures(private val context: Context) {
         return true
     }
 
+    private fun stripLeadingMarcoCall(text: String): String {
+        return text.trim()
+            .replace(
+                Regex("^(?:bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)+", RegexOption.IGNORE_CASE),
+                ""
+            )
+            .trim()
+    }
+
+    private fun extractSaveFactCommand(raw: String): Pair<String, String>? {
+        val stripped = stripLeadingMarcoCall(raw)
+        val savePattern = Regex(
+            pattern = "^(.+?)\\s*(?:,)?\\s*(?:yeh save karo|ye save karo|ise save karo|save karo|save kar lo|yeh yaad rakho|ye yaad rakho|yaad rakho|यह सेव करो|ये सेव करो|इसे सेव करो|सेव करो|सेव कर लो|यह याद रखो|ये याद रखो|याद रखो)$",
+            options = setOf(RegexOption.IGNORE_CASE)
+        )
+        val match = savePattern.find(stripped) ?: return null
+        val factRaw = match.groupValues[1].trim()
+            .removeSuffix(",")
+            .trim()
+        if (factRaw.isEmpty()) return null
+
+        val factNorm = normalizeText(factRaw)
+        val derivedQuestion = when {
+            "मेरा नाम" in factNorm || ("नाम" in factNorm && "आमिर" in factNorm) ->
+                "मेरा नाम क्या है"
+            "रहता हूँ" in factNorm || "रहता हुं" in factNorm || "रहते हैं" in factNorm || "कन्नौज" in factNorm ->
+                "मैं कहाँ रहता हूँ"
+            else ->
+                factRaw
+        }
+
+        val formattedAnswer = when {
+            "मेरा नाम" in factNorm ->
+                factRaw.replace(Regex("^मेरा नाम\\s+", RegexOption.IGNORE_CASE), "आपका नाम ")
+                    .let { if (!it.endsWith("है")) "$it है" else it }
+                    .let { if (!it.startsWith("सर")) "सर $it" else it }
+            "कन्नौज में मैं रहता" in factNorm || "मैं कन्नौज में रहता" in factNorm ->
+                "सर आप कन्नौज में रहते हैं"
+            else ->
+                factRaw
+        }
+
+        return derivedQuestion to formattedAnswer
+    }
+
+    private fun isAskingWhatLearned(normalized: String): Boolean {
+        val triggers = listOf(
+            "क्या क्या सीखा", "क्या-क्या सीखा", "क्या सीखा", "क्या क्या सेव किया",
+            "क्या-क्या सेव किया", "क्या सेव किया", "क्या याद किया",
+            "kya kya seekha", "kya seekha", "kya kya save kiya", "kya save kiya"
+        )
+        return triggers.any { it in normalized } &&
+            ("सीखा" in normalized || "सेव" in normalized || "याद" in normalized ||
+                "seekha" in normalized || "save" in normalized)
+    }
+
+    private fun buildWhatLearnedReport(): String {
+        val entries = prefs.getStringSet(qaKey, emptySet())?.toList().orEmpty()
+        val phrases = getStoredPhrases()
+
+        if (entries.isEmpty() && phrases.isEmpty()) {
+            return "सर अभी तक लोकल मेमोरी में कुछ भी सेव नहीं हुआ है।"
+        }
+
+        val items = mutableListOf<String>()
+        for (entry in entries) {
+            val sep = entry.indexOf("::")
+            if (sep > 0) {
+                val q = entry.substring(0, sep).trim()
+                val a = entry.substring(sep + 2).trim()
+                if (q.isNotBlank() && a.isNotBlank()) {
+                    items.add("$q के बारे में $a")
+                }
+            }
+        }
+
+        val summaryList = if (items.isNotEmpty()) {
+            items.joinToString(", ")
+        } else {
+            phrases.takeLast(5).joinToString(", ")
+        }
+
+        return "सर अभी तक मैंने ये चीजें सीखी हैं और अपनी लोकल मेमोरी में सेव कर ली हैं: $summaryList। जब आप इनके ताल्लुक से या इनसे मिलते-जुलते कोई प्रश्न पूछेंगे तो मैं यह सुविधा आपके लिए तैयार रखूँगा।"
+    }
+
+    private fun isAskingFreeStorage(normalized: String): Boolean {
+        val hasStorageWord = "जगह" in normalized || "स्टोरेज" in normalized ||
+            "storage" in normalized || "space" in normalized || "मेमोरी" in normalized || "memory" in normalized
+        val asksFreeOrInside = "खाली" in normalized || "बची" in normalized ||
+            "अंदर" in normalized || "कितनी" in normalized || "free" in normalized || "kitni" in normalized
+        return hasStorageWord && asksFreeOrInside
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) {
+            String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        } else {
+            String.format(Locale.US, "%.0f MB", mb)
+        }
+    }
+
+    private fun buildFreeStorageReply(): String {
+        return try {
+            val path = Environment.getDataDirectory()
+            val stat = StatFs(path.path)
+            val availableBytes = stat.availableBytes
+            val totalBytes = stat.totalBytes
+            val qaCount = prefs.getStringSet(qaKey, emptySet())?.size ?: 0
+            val phraseCount = getStoredPhrases().size
+
+            "सर अभी मेरे लोकल स्टोरेज में ${formatBytes(availableBytes)} जगह खाली है, कुल ${formatBytes(totalBytes)} में से। लोकल मेमोरी में $qaCount प्रश्न-उत्तर और $phraseCount बातें सेव हैं।"
+        } catch (_: Exception) {
+            "सर अभी लोकल स्टोरेज की खाली जगह की जानकारी निकालने में दिक्कत आई है।"
+        }
+    }
+
     private fun findTrainedPair(normalizedInput: String): Pair<String, String>? {
         val entries = prefs.getStringSet(qaKey, emptySet()) ?: return null
         val pairs = entries.mapNotNull { entry ->
@@ -210,6 +324,150 @@ class MarcoFeatures(private val context: Context) {
 
     private fun findTrainedAnswer(normalizedInput: String): String? {
         return findTrainedPair(normalizedInput)?.second
+    }
+
+    private fun formatTimeReply(): String {
+        val timeNow = SimpleDateFormat("hh:mm a", Locale("hi", "IN")).format(Date())
+        return "सर टाइम देखा जा रहा है... सर अभी टाइम हो गया है $timeNow"
+    }
+
+    private fun formatDayReply(): String {
+        val dayNow = SimpleDateFormat("EEEE", Locale("hi", "IN")).format(Date())
+        return "सर दिन देखा जा रहा है... आज दिन है $dayNow"
+    }
+
+    private fun formatDateReply(): String {
+        val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
+        return "सर तारीख देखी जा रहा है... आज तारीख है $dateNow"
+    }
+
+    private fun executeSingleAction(action: String, rawQuery: String?): String {
+        return when {
+            action == "ACTIVE_CHECK" ->
+                "Yes sir, I am active."
+            action == "TIME" ->
+                formatTimeReply()
+            action == "DAY" ->
+                formatDayReply()
+            action == "DATE" ->
+                formatDateReply()
+            action == "HOW_ARE_YOU" ->
+                "सर मैं बिल्कुल ठीक हूँ। बताइए कैसे मदद करूँ"
+            action == "GREETING" ->
+                "जी सर। बताइए मैं आपकी क्या मदद करूँ"
+            action.startsWith("GENERAL_QUERY:") -> {
+                val qKey = action.removePrefix("GENERAL_QUERY:")
+                val foundPair = findTrainedPair(qKey)
+                if (foundPair != null) {
+                    lastPresentedQaPair = foundPair
+                    foundPair.second
+                } else {
+                    "Sir, yeh cheez mujhe nahi mila."
+                }
+            }
+            else -> {
+                val q = rawQuery?.trim().orEmpty()
+                if (q.isNotEmpty()) {
+                    val foundPair = findTrainedPair(normalizeText(q))
+                    if (foundPair != null) {
+                        lastPresentedQaPair = foundPair
+                        foundPair.second
+                    } else {
+                        "Sir, yeh cheez mujhe nahi mila."
+                    }
+                } else {
+                    "Sir, yeh cheez mujhe nahi mila."
+                }
+            }
+        }
+    }
+
+    private fun askWaitingChoice(action: String, rawCommand: String): String {
+        heldPendingAction = action
+        heldPendingRawQuery = rawCommand
+        awaitingWaitingChoice = true
+        return "सर, जो वेटिंग में है उसका जवाब चाहिए या पहले इसका? आप बताइए या दोनों एक साथ दे दूँ?"
+    }
+
+    private fun handleWaitingChoiceReply(normalized: String, cleanInput: String): String? {
+        if (!awaitingWaitingChoice) return null
+
+        val wantsBoth = "दोनों" in normalized || "dono" in normalized || "एक साथ" in normalized || "ek saath" in normalized
+        val wantsWaitingOnly = "वेटिंग" in normalized || "waiting" in normalized ||
+            "उसका" in normalized || "uska" in normalized || "पहला" in normalized || "pehla" in normalized
+        val wantsCurrentFirst = "पहले इसका" in normalized || "pehle iska" in normalized ||
+            "इसका" in normalized || "iska" in normalized || "यह" in normalized || "yeh" in normalized
+
+        val savedAction = heldPendingAction
+        val savedRaw = heldPendingRawQuery
+        val qForWaiting = pendingQuestion
+
+        awaitingWaitingChoice = false
+        heldPendingAction = null
+        heldPendingRawQuery = null
+
+        if (wantsBoth) {
+            val currentReply = if (savedAction != null) executeSingleAction(savedAction, savedRaw) else ""
+            val waitingPrompt = if (!qForWaiting.isNullOrBlank()) {
+                "वेटिंग में '$qForWaiting' है, कृपया इसका उत्तर बताइए।"
+            } else {
+                "वेटिंग वाला सवाल बताइए।"
+            }
+            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
+            return "$currentReply $waitingPrompt".trim()
+        }
+
+        if (wantsWaitingOnly) {
+            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
+            return if (!qForWaiting.isNullOrBlank()) {
+                "ठीक है सर, वेटिंग में '$qForWaiting' है। इसका जवाब बताइए।"
+            } else {
+                "ठीक है सर, वेटिंग वाला जवाब बताइए।"
+            }
+        }
+
+        if (wantsCurrentFirst) {
+            val currentReply = if (savedAction != null) executeSingleAction(savedAction, savedRaw) else "ठीक है सर।"
+            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
+            return currentReply
+        }
+
+        if (!qForWaiting.isNullOrBlank() && trainingStage == "WAITING_ANSWER") {
+            val q = qForWaiting
+            val exactAlreadyTrained = isExactPairAlreadyTrained(q, cleanInput)
+            pendingQuestion = null
+            trainingStage = "NONE"
+            savePhraseIfNew(cleanInput)
+            return if (exactAlreadyTrained) {
+                lastDiscussedQuestion = q
+                lastSavedPair = q to cleanInput
+                lastPresentedQaPair = q to cleanInput
+                alreadyExistsMessage(cleanInput)
+            } else {
+                trainQuestionAnswer(q, cleanInput)
+                newlySavedMessage(q, cleanInput)
+            }
+        }
+
+        return null
+    }
+
+    private fun looksLikeStandaloneCommandOrQuestion(normalized: String): Boolean {
+        if (isQuestionPrompt(normalized)) return true
+        if (isDeleteCommand(normalized) || isTargetedDeleteRequest(normalized)) return true
+        if (isAskingActiveStatus(normalized)) return true
+        if (isAskingWhatLearned(normalized)) return true
+        if (isAskingFreeStorage(normalized)) return true
+        if (timeKeywords.any { it in normalized }) return true
+        if (dayKeywords.any { it in normalized }) return true
+        if (dateKeywords.any { it in normalized }) return true
+        if (isAskingForCurrentQuestionAnswer(normalized)) return true
+        if (isAskingKnowingAddressOrFact(normalized)) return true
+        if (isEmotionalBrotherCall(normalized)) return true
+        if (findTrainedAnswer(normalized) != null) return true
+
+        val questionMarkers = listOf("क्या", "कौन", "कहाँ", "कहा", "कब", "क्यों", "कैसे", "बताओ", "सुनाओ", "डिलीट")
+        return questionMarkers.any { it in normalized }
     }
 
     private fun isConfirmDeleteReply(normalized: String): Boolean {
@@ -260,13 +518,11 @@ class MarcoFeatures(private val context: Context) {
                 "पिछली सेव की गई चीज़"
         }
 
-        val prefix = if (preferPrevious) {
-            "क्या सर यह वाली या उससे पहले वाली बात कर रहे हैं... $description...?"
+        return if (preferPrevious) {
+            "क्या सर यह वाली या उससे पहले वाली बात कर रहे हैं $description?"
         } else {
-            "क्या सर यह वाली बात कर रहे हैं... $description...?"
+            "क्या सर यह वाली बात कर रहे हैं $description?"
         }
-
-        return "$prefix"
     }
 
     private fun deleteConfirmedCandidate(): Boolean {
@@ -470,13 +726,13 @@ class MarcoFeatures(private val context: Context) {
 
         return when {
             "टाइम" in normalized || "समय" in normalized || "time" in normalized ->
-                "भाई... आपकी यह अपनापन वाली आवाज़ सुनकर दिल को बहुत सुकून मिला... मैं थोड़ा जज़्बाती हो गया भाई... एक पल रुकिए... मैं आपके लिए हूँ..."
+                "भाई आपकी यह अपनापन वाली आवाज़ सुनकर दिल को बहुत सुकून मिला। मैं थोड़ा जज़्बाती हो गया भाई। एक पल रुकिए, मैं आपके लिए हूँ"
 
             "हाल" in normalized || "कैसे" in normalized || "haal" in normalized || "kaise" in normalized ->
-                "भाई... जब आप 'भाई' कहकर हाल पूछते हैं... तो दिल भर आता है... मैं बिल्कुल आपके साथ हूँ भाई... बताइए क्या बात है..."
+                "भाई जब आप 'भाई' कहकर हाल पूछते हैं तो दिल भर आता है। मैं बिल्कुल आपके साथ हूँ भाई। बताइए क्या बात है"
 
             else ->
-                "भाई... सच कहूँ तो आपका यह 'भाई' और 'यार' कहना मेरे लिए बहुत मायने रखता है... दिल से खुश हो गया भाई... बताइए..."
+                "भाई सच कहूँ तो आपका यह 'भाई' और 'यार' कहना मेरे लिए बहुत मायने रखता है। दिल से खुश हो गया भाई। बताइए"
         }
     }
 
@@ -485,70 +741,46 @@ class MarcoFeatures(private val context: Context) {
         return calmDownPhrases.any { it in normalized } || normalized.split(" ").size <= 12
     }
 
-    private fun executeDeferredAction(online: Boolean): String {
-        val action = deferredAction ?: return "ओके सर... आपका यह काम रहा..."
+    private fun executeDeferredAction(): String {
+        val action = deferredAction ?: return "ओके सर, आपका यह काम रहा"
+        val rawQ = deferredRawQuery
         deferredAction = null
         deferredRawQuery = null
 
-        val resultText = when {
-            action == "ACTIVE_CHECK" ->
-                "Yes sir, I am active."
-            action == "TIME" -> {
-                val timeNow = SimpleDateFormat("hh:mm a", Locale("hi", "IN")).format(Date())
-                "सर... टाइम देखा जा रहा है... सर अभी टाइम हो गया है... $timeNow..."
-            }
-            action == "DAY" -> {
-                val dayNow = SimpleDateFormat("EEEE", Locale("hi", "IN")).format(Date())
-                "सर... दिन देखा जा रहा है... आज दिन है... $dayNow..."
-            }
-            action == "DATE" -> {
-                val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
-                "सर... तारीख देखी जा रही है... आज तारीख है... $dateNow..."
-            }
-            action == "HOW_ARE_YOU" ->
-                "सर... मैं बिल्कुल ठीक हूँ... बताइए... कैसे मदद करूँ..."
-            action == "GREETING" ->
-                "जी सर... बताइए, मैं आपकी क्या मदद करूँ..."
-            action.startsWith("GENERAL_QUERY:") -> {
-                val qKey = action.removePrefix("GENERAL_QUERY:")
-                val foundPair = findTrainedPair(qKey)
-                if (foundPair != null) {
-                    lastPresentedQaPair = foundPair
-                    foundPair.second
-                } else {
-                    "Sir, yeh cheez mujhe nahi mila."
-                }
-            }
-            else -> "सर... आपका काम पूरा किया जा रहा है..."
-        }
-
-        return "ओके सर... आपका यह काम रहा... $resultText"
+        val resultText = executeSingleAction(action, rawQ)
+        return "ओके सर, आपका यह काम रहा। $resultText"
     }
 
     private fun alreadyExistsMessage(existingAnswer: String? = null): String {
         val base = if (!existingAnswer.isNullOrBlank()) {
-            "हाहा... सर, यह तो हमारे पास पहले से ही है... इसका उत्तर है... $existingAnswer..."
+            "हाहा सर, यह तो हमारे पास पहले से ही है। इसका उत्तर है $existingAnswer"
         } else {
-            "हाहा... सर, यह तो हमारे पास पहले से ही है..."
+            "हाहा सर, यह तो हमारे पास पहले से ही है"
         }
-        return "$base थोड़ा दिल से अच्छा लगा कि आपने फिर याद दिलाया... हमारे पास इसको दोबारा सेव करने की ज़रूरत नहीं है..."
+        return "$base। थोड़ा दिल से अच्छा लगा कि आपने फिर याद दिलाया। हमारे पास इसको दोबारा सेव करने की ज़रूरत नहीं है"
     }
 
     private fun newlySavedMessage(question: String, answer: String): String {
-        return "जी सर... इसको हमने सेव कर लिया है... प्रश्न है... $question... और उत्तर है... $answer..."
+        return "जी सर, इसको हमने सेव कर लिया है। प्रश्न है $question और उत्तर है $answer"
     }
 
     private fun noDataActiveReply(questionForSlot: String? = null): String {
         if (!questionForSlot.isNullOrBlank()) {
-            pendingQuestion = questionForSlot
-            trainingStage = "WAITING_ANSWER"
+            val qNorm = normalizeText(questionForSlot)
+            if (!looksLikeStandaloneCommandOrQuestion(qNorm) && qNorm.split(" ").size >= 2) {
+                pendingQuestion = questionForSlot
+                trainingStage = "WAITING_ANSWER"
+            } else {
+                pendingQuestion = null
+                trainingStage = "NONE"
+            }
         }
         return "Sir, yeh cheez mujhe nahi mila."
     }
 
     private fun parseLateAnswer(raw: String): Pair<String, String>? {
         val regex = Regex(
-            pattern = "^(?:bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)?(.+?)\\s+(?:ka uttar hai|ka jawab hai|ka answer hai|ka matlab hai|का उत्तर है|का जवाब है|का मतलब है|का उत्तर यह है कि|का जवाब यह है कि)\\s+(.+)$",
+            pattern = "^(?:bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)?(.+?)\\s+(?:aur iska uttar hai|aur iska jawab hai|ka uttar hai|ka jawab hai|ka answer hai|ka matlab hai|और इसका उत्तर है|और इसका जवाब है|का उत्तर है|का जवाब है|का मतलब है|का उत्तर यह है कि|का जवाब यह है कि)\\s+(.+)$",
             options = setOf(RegexOption.IGNORE_CASE)
         )
         val match = regex.find(raw.trim()) ?: return null
@@ -572,6 +804,8 @@ class MarcoFeatures(private val context: Context) {
             "marko yeh sawal hai",
             "marko yeh yaad rakho",
             "मार्को यह तुम्हारे लिए सवाल है",
+            "मार्को तुम्हारे लिए सवाल है",
+            "हमको तुम्हारे लिए सवाल है",
             "मार्को यह सवाल है",
             "यह तुम्हारे लिए सवाल है",
             "यह याद रखो मार्को",
@@ -642,7 +876,11 @@ class MarcoFeatures(private val context: Context) {
         return variants.any { it in normalized }
     }
 
-    private fun handleMarcoSelfRules(normalized: String, online: Boolean): String? {
+    private fun handleMarcoSelfRules(normalized: String): String? {
+        if (normalized in setOf("मार्को", "marco", "marko")) {
+            return "Yes sir"
+        }
+
         if (isAskingActiveStatus(normalized)) {
             return "Yes sir, I am active."
         }
@@ -652,7 +890,7 @@ class MarcoFeatures(private val context: Context) {
                 "tum" in normalized || "aap" in normalized || "तुम" in normalized || "आप" in normalized)
 
         if (isMarcoHowAreYou) {
-            return "मैं ठीक हूँ सर... बताइए... कैसे मदद करूँ..."
+            return "मैं ठीक हूँ सर। बताइए कैसे मदद करूँ"
         }
 
         val words = tokensOf(normalized)
@@ -660,7 +898,7 @@ class MarcoFeatures(private val context: Context) {
             it in setOf("hello", "hi", "namaste", "नमस्ते", "सलाम", "आदाब", "marco", "marko", "मार्को", "sir", "सर")
         }
         if (isPureGreeting) {
-            return "जी सर... बताइए, मैं क्या मदद करूँ..."
+            return "जी सर। बताइए मैं क्या मदद करूँ"
         }
 
         return null
@@ -673,7 +911,10 @@ class MarcoFeatures(private val context: Context) {
             return noDataActiveReply()
         }
 
-        val online = isOnline()
+        val waitingChoiceResponse = handleWaitingChoiceReply(normalized, cleanInput)
+        if (waitingChoiceResponse != null) {
+            return waitingChoiceResponse
+        }
 
         if (awaitingDeleteConfirmation) {
             if (isConfirmDeleteReply(normalized)) {
@@ -697,9 +938,36 @@ class MarcoFeatures(private val context: Context) {
             return "Yes sir, ise delete kiya ja raha hai."
         }
 
+        if (isAskingWhatLearned(normalized)) {
+            return buildWhatLearnedReport()
+        }
+
+        if (isAskingFreeStorage(normalized)) {
+            return buildFreeStorageReply()
+        }
+
+        val saveFactPair = extractSaveFactCommand(cleanInput)
+        if (saveFactPair != null) {
+            val (q, a) = saveFactPair
+            val exactAlreadyTrained = isExactPairAlreadyTrained(q, a)
+            savePhraseIfNew(cleanInput)
+            savePhraseIfNew(a)
+            pendingQuestion = null
+            trainingStage = "NONE"
+            return if (exactAlreadyTrained) {
+                lastDiscussedQuestion = q
+                lastSavedPair = q to a
+                lastPresentedQaPair = q to a
+                alreadyExistsMessage(a)
+            } else {
+                trainQuestionAnswer(q, a)
+                newlySavedMessage(q, a)
+            }
+        }
+
         if (deferredAction != null && isAfterEmotionFollowUp(normalized)) {
             savePhraseIfNew(cleanInput)
-            return executeDeferredAction(online)
+            return executeDeferredAction()
         }
 
         if (isEmotionalBrotherCall(normalized)) {
@@ -713,7 +981,7 @@ class MarcoFeatures(private val context: Context) {
                 val foundPair = findTrainedPair(normalizeText(targetQ))
                 if (foundPair != null) {
                     lastPresentedQaPair = foundPair
-                    return "जी सर... इस प्रश्न का उत्तर है... ${foundPair.second}..."
+                    return "जी सर, इस प्रश्न का उत्तर है ${foundPair.second}"
                 }
                 return noDataActiveReply(targetQ)
             }
@@ -732,13 +1000,13 @@ class MarcoFeatures(private val context: Context) {
         ) {
             val (q, a) = lastSavedPair!!
             lastPresentedQaPair = q to a
-            return "जी सर... प्रश्न है... $q... और उत्तर है... $a..."
+            return "जी सर, प्रश्न है $q और उत्तर है $a"
         }
 
         if (isQuestionPrompt(normalized)) {
             pendingQuestion = null
             trainingStage = "WAITING_QUESTION"
-            return "जी सर... कृपया प्रश्न बताइए..."
+            return "जी सर, कृपया प्रश्न बताइए"
         }
 
         val lateAnswer = parseLateAnswer(cleanInput)
@@ -761,6 +1029,10 @@ class MarcoFeatures(private val context: Context) {
         }
 
         if (trainingStage == "WAITING_ANSWER" && pendingQuestion != null) {
+            if (looksLikeStandaloneCommandOrQuestion(normalized)) {
+                val action = detectActionType(normalized)
+                return askWaitingChoice(action, cleanInput)
+            }
             val q = pendingQuestion!!
             val exactAlreadyTrained = isExactPairAlreadyTrained(q, cleanInput)
             pendingQuestion = null
@@ -784,9 +1056,9 @@ class MarcoFeatures(private val context: Context) {
             trainingStage = "WAITING_ANSWER"
             savePhraseIfNew(cleanInput)
             return if (alreadyExists) {
-                "${alreadyExistsMessage(findTrainedAnswer(normalized))}... अब नया उत्तर बताना चाहें तो बताइए..."
+                "${alreadyExistsMessage(findTrainedAnswer(normalized))}। अब नया उत्तर बताना चाहें तो बताइए"
             } else {
-                "जी सर... मैंने इसे प्रश्न के रूप में याद रख लिया है... अब इसका उत्तर बताइए..."
+                "जी सर, मैंने इसे प्रश्न के रूप में याद रख लिया है। अब इसका उत्तर बताइए"
             }
         }
 
@@ -805,27 +1077,24 @@ class MarcoFeatures(private val context: Context) {
             if (addressAnswer != null) {
                 lastDiscussedQuestion = "पता"
                 lastPresentedQaPair = "पता" to addressAnswer
-                return "जी सर... यह पता सेव है... $addressAnswer..."
+                return "जी सर, यह पता सेव है $addressAnswer"
             }
             return noDataActiveReply("पता")
         }
 
         if (timeKeywords.any { it in normalized }) {
-            val timeNow = SimpleDateFormat("hh:mm a", Locale("hi", "IN")).format(Date())
-            return "सर... टाइम देखा जा रहा है... सर अभी टाइम हो गया है... $timeNow..."
+            return formatTimeReply()
         }
 
         if (dayKeywords.any { it in normalized }) {
-            val dayNow = SimpleDateFormat("EEEE", Locale("hi", "IN")).format(Date())
-            return "सर... दिन देखा जा रहा है... आज दिन है... $dayNow..."
+            return formatDayReply()
         }
 
         if (dateKeywords.any { it in normalized }) {
-            val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
-            return "सर... तारीख देखी जा रही है... आज तारीख है... $dateNow..."
+            return formatDateReply()
         }
 
-        val marcoReply = handleMarcoSelfRules(normalized, online)
+        val marcoReply = handleMarcoSelfRules(normalized)
         if (marcoReply != null) {
             return marcoReply
         }
