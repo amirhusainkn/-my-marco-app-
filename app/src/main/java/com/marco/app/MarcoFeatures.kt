@@ -21,6 +21,12 @@ class MarcoFeatures(private val context: Context) {
     private var deferredAction: String? = null
     private var deferredRawQuery: String? = null
 
+    private var awaitingDeleteConfirmation: Boolean = false
+    private var candidateDeleteQaPair: Pair<String, String>? = null
+    private var candidateDeletePhrase: String? = null
+    private var lastPresentedQaPair: Pair<String, String>? = null
+    private var lastPresentedPhrase: String? = null
+
     private val emotionalPhrases = listOf(
         "भाई मार्को", "मार्को भाई", "भाई यार मार्को", "यार मार्को",
         "मेरे भाई मार्को", "मार्को भाई जरा टाइम बताना", "मार्को भाई ज़रा टाइम बताना",
@@ -150,6 +156,7 @@ class MarcoFeatures(private val context: Context) {
 
         currentList.add(clean)
         saveStoredPhrases(currentList)
+        lastPresentedPhrase = clean
         return true
     }
 
@@ -165,10 +172,11 @@ class MarcoFeatures(private val context: Context) {
         prefs.edit().putStringSet(qaKey, existing).apply()
         lastDiscussedQuestion = qClean
         lastSavedPair = qClean to aClean
+        lastPresentedQaPair = qClean to aClean
         return true
     }
 
-    private fun findTrainedAnswer(normalizedInput: String): String? {
+    private fun findTrainedPair(normalizedInput: String): Pair<String, String>? {
         val entries = prefs.getStringSet(qaKey, emptySet()) ?: return null
         val pairs = entries.mapNotNull { entry ->
             val sep = entry.indexOf("::")
@@ -178,13 +186,13 @@ class MarcoFeatures(private val context: Context) {
             if (q.isNotBlank() && a.isNotBlank()) q to a else null
         }
 
-        pairs.firstOrNull { it.first == normalizedInput }?.let { return it.second }
-        pairs.firstOrNull { normalizedInput.contains(it.first) }?.let { return it.second }
+        pairs.firstOrNull { it.first == normalizedInput }?.let { return it }
+        pairs.firstOrNull { normalizedInput.contains(it.first) }?.let { return it }
 
         val inputTokens = tokensOf(normalizedInput)
         if (inputTokens.isEmpty()) return null
 
-        var bestAnswer: String? = null
+        var bestPair: Pair<String, String>? = null
         var bestScore = 0.0
 
         for ((savedQ, savedA) in pairs) {
@@ -194,10 +202,237 @@ class MarcoFeatures(private val context: Context) {
             val score = common / savedTokens.size.toDouble()
             if (score >= 0.65 && score > bestScore) {
                 bestScore = score
-                bestAnswer = savedA
+                bestPair = savedQ to savedA
             }
         }
-        return bestAnswer
+        return bestPair
+    }
+
+    private fun findTrainedAnswer(normalizedInput: String): String? {
+        return findTrainedPair(normalizedInput)?.second
+    }
+
+    private fun isConfirmDeleteReply(normalized: String): Boolean {
+        val confirmWords = setOf(
+            "यस", "yes", "हाँ", "हां", "haan", "han", "वही", "wahi", "हाँ वही",
+            "हां वही", "हाँ डिलीट करो", "हां डिलीट करो", "कर दो", "डिलीट कर दो", "delete kar do"
+        )
+        return normalized in confirmWords ||
+            normalized.startsWith("यस ") || normalized.startsWith("yes ") ||
+            normalized.startsWith("हाँ ") || normalized.startsWith("हां ") ||
+            normalized.startsWith("haan ") || normalized.startsWith("वही ")
+    }
+
+    private fun isCancelDeleteReply(normalized: String): Boolean {
+        val cancelWords = setOf(
+            "नहीं", "nahi", "nahin", "no", "मत करो", "रहने दो", "cancel"
+        )
+        return normalized in cancelWords ||
+            normalized.startsWith("नहीं ") || normalized.startsWith("nahi ") || normalized.startsWith("no ")
+    }
+
+    private fun isTargetedDeleteRequest(normalized: String): Boolean {
+        val hasDeleteOrWrong = "डिलीट" in normalized || "delete" in normalized ||
+            "हटा" in normalized || "मिटा" in normalized || "यह नहीं" in normalized || "ये नहीं" in normalized
+        val refersRecentOrPrevious = "जो आपने अभी बताई" in normalized ||
+            "जो अभी बताई" in normalized || "यह वाली" in normalized ||
+            "उससे पहले वाली" in normalized || "पहले वाली" in normalized ||
+            "यह नहीं" in normalized || "ये नहीं" in normalized
+        return hasDeleteOrWrong && refersRecentOrPrevious
+    }
+
+    private fun prepareDeleteConfirmationPrompt(preferPrevious: Boolean): String {
+        val qaCandidate = lastPresentedQaPair ?: lastSavedPair
+        val phraseCandidate = lastPresentedPhrase
+
+        candidateDeleteQaPair = qaCandidate
+        candidateDeletePhrase = phraseCandidate
+        awaitingDeleteConfirmation = true
+
+        val description = when {
+            qaCandidate != null ->
+                "प्रश्न '${qaCandidate.first}' और उत्तर '${qaCandidate.second}'"
+            !phraseCandidate.isNullOrBlank() ->
+                "'$phraseCandidate'"
+            !lastDiscussedQuestion.isNullOrBlank() ->
+                "'$lastDiscussedQuestion'"
+            else ->
+                "पिछली सेव की गई चीज़"
+        }
+
+        val prefix = if (preferPrevious) {
+            "क्या सर यह वाली या उससे पहले वाली बात कर रहे हैं... $description...?"
+        } else {
+            "क्या सर यह वाली बात कर रहे हैं... $description...?"
+        }
+
+        return "$prefix"
+    }
+
+    private fun deleteConfirmedCandidate(): Boolean {
+        var deletedAny = false
+        val qaPair = candidateDeleteQaPair
+        val phrase = candidateDeletePhrase
+
+        val existingQa = prefs.getStringSet(qaKey, emptySet())?.toMutableSet()
+        if (existingQa != null && existingQa.isNotEmpty() && qaPair != null) {
+            val targetQNorm = normalizeText(qaPair.first)
+            val targetANorm = normalizeText(qaPair.second)
+            val beforeSize = existingQa.size
+            existingQa.removeAll { entry ->
+                val sep = entry.indexOf("::")
+                if (sep <= 0) {
+                    false
+                } else {
+                    val qNorm = normalizeText(entry.substring(0, sep))
+                    val aNorm = normalizeText(entry.substring(sep + 2))
+                    qNorm == targetQNorm || (targetANorm.isNotBlank() && aNorm == targetANorm)
+                }
+            }
+            if (existingQa.size < beforeSize) {
+                prefs.edit().putStringSet(qaKey, existingQa).apply()
+                deletedAny = true
+            }
+        }
+
+        val phrases = getStoredPhrases()
+        if (phrases.isNotEmpty()) {
+            val toRemove = mutableSetOf<String>()
+            if (qaPair != null) {
+                toRemove.add(normalizeText(qaPair.first))
+                toRemove.add(normalizeText(qaPair.second))
+            }
+            if (!phrase.isNullOrBlank()) {
+                toRemove.add(normalizeText(phrase))
+            }
+            if (toRemove.isNotEmpty()) {
+                val filtered = phrases.filterNot { normalizeText(it) in toRemove }
+                if (filtered.size < phrases.size) {
+                    saveStoredPhrases(filtered)
+                    deletedAny = true
+                }
+            }
+        }
+
+        if (qaPair != null && lastSavedPair?.first == qaPair.first) {
+            lastSavedPair = null
+        }
+        if (qaPair != null && lastDiscussedQuestion == qaPair.first) {
+            lastDiscussedQuestion = null
+        }
+        if (qaPair != null && lastPresentedQaPair?.first == qaPair.first) {
+            lastPresentedQaPair = null
+        }
+        if (!phrase.isNullOrBlank() && lastPresentedPhrase == phrase) {
+            lastPresentedPhrase = null
+        }
+
+        awaitingDeleteConfirmation = false
+        candidateDeleteQaPair = null
+        candidateDeletePhrase = null
+
+        return deletedAny
+    }
+
+    private fun clearDeleteConfirmationState() {
+        awaitingDeleteConfirmation = false
+        candidateDeleteQaPair = null
+        candidateDeletePhrase = null
+    }
+
+    private fun isDeleteCommand(normalized: String): Boolean {
+        val hasDeleteWord = "डिलीट" in normalized || "delete" in normalized ||
+            "हटा दो" in normalized || "मिटा दो" in normalized || "hata do" in normalized || "mita do" in normalized
+        val refersThisOrMemory = "यह" in normalized || "ये" in normalized || "इसे" in normalized ||
+            "yeh" in normalized || "ye" in normalized || "ise" in normalized ||
+            "मेमोरी" in normalized || "memory" in normalized || "चीज" in normalized || "चीज़" in normalized ||
+            "मार्को" in normalized || "marco" in normalized || "marko" in normalized
+        return hasDeleteWord && refersThisOrMemory
+    }
+
+    private fun deleteLastSavedOrDiscussedMemory(): Boolean {
+        var deletedAny = false
+
+        val targetPair = lastSavedPair ?: lastPresentedQaPair
+        val targetQNorm = when {
+            targetPair != null -> normalizeText(targetPair.first)
+            !lastDiscussedQuestion.isNullOrBlank() -> normalizeText(lastDiscussedQuestion!!)
+            !pendingQuestion.isNullOrBlank() -> normalizeText(pendingQuestion!!)
+            else -> null
+        }
+
+        val existingQa = prefs.getStringSet(qaKey, emptySet())?.toMutableSet()
+        if (existingQa != null && existingQa.isNotEmpty()) {
+            if (!targetQNorm.isNullOrBlank()) {
+                val beforeSize = existingQa.size
+                existingQa.removeAll { entry ->
+                    val sep = entry.indexOf("::")
+                    if (sep <= 0) false else normalizeText(entry.substring(0, sep)) == targetQNorm
+                }
+                if (existingQa.size < beforeSize) {
+                    deletedAny = true
+                }
+            }
+            if (!deletedAny && targetPair != null) {
+                val targetANorm = normalizeText(targetPair.second)
+                val beforeSize = existingQa.size
+                existingQa.removeAll { entry ->
+                    val sep = entry.indexOf("::")
+                    if (sep <= 0) false else normalizeText(entry.substring(sep + 2)) == targetANorm
+                }
+                if (existingQa.size < beforeSize) {
+                    deletedAny = true
+                }
+            }
+            if (deletedAny) {
+                prefs.edit().putStringSet(qaKey, existingQa).apply()
+            }
+        }
+
+        val phrases = getStoredPhrases()
+        if (phrases.isNotEmpty()) {
+            val toRemoveNorms = mutableSetOf<String>()
+            if (targetPair != null) {
+                toRemoveNorms.add(normalizeText(targetPair.first))
+                toRemoveNorms.add(normalizeText(targetPair.second))
+            }
+            if (!lastDiscussedQuestion.isNullOrBlank()) {
+                toRemoveNorms.add(normalizeText(lastDiscussedQuestion!!))
+            }
+            if (!pendingQuestion.isNullOrBlank()) {
+                toRemoveNorms.add(normalizeText(pendingQuestion!!))
+            }
+            if (!lastPresentedPhrase.isNullOrBlank()) {
+                toRemoveNorms.add(normalizeText(lastPresentedPhrase!!))
+            }
+
+            if (toRemoveNorms.isNotEmpty()) {
+                val filtered = phrases.filterNot { normalizeText(it) in toRemoveNorms }
+                if (filtered.size < phrases.size) {
+                    saveStoredPhrases(filtered)
+                    deletedAny = true
+                }
+            } else {
+                phrases.removeAt(phrases.lastIndex)
+                saveStoredPhrases(phrases)
+                deletedAny = true
+            }
+        }
+
+        if (lastSavedPair != null || lastDiscussedQuestion != null || pendingQuestion != null ||
+            lastPresentedQaPair != null || lastPresentedPhrase != null || trainingStage != "NONE"
+        ) {
+            deletedAny = true
+        }
+
+        lastSavedPair = null
+        lastDiscussedQuestion = null
+        pendingQuestion = null
+        lastPresentedQaPair = null
+        lastPresentedPhrase = null
+        trainingStage = "NONE"
+
+        return deletedAny
     }
 
     private fun isAskingActiveStatus(normalized: String): Boolean {
@@ -276,8 +511,13 @@ class MarcoFeatures(private val context: Context) {
                 "जी सर... बताइए, मैं आपकी क्या मदद करूँ..."
             action.startsWith("GENERAL_QUERY:") -> {
                 val qKey = action.removePrefix("GENERAL_QUERY:")
-                val found = findTrainedAnswer(qKey)
-                found ?: "Sir, yeh cheez mujhe nahi mila."
+                val foundPair = findTrainedPair(qKey)
+                if (foundPair != null) {
+                    lastPresentedQaPair = foundPair
+                    foundPair.second
+                } else {
+                    "Sir, yeh cheez mujhe nahi mila."
+                }
             }
             else -> "सर... आपका काम पूरा किया जा रहा है..."
         }
@@ -435,6 +675,28 @@ class MarcoFeatures(private val context: Context) {
 
         val online = isOnline()
 
+        if (awaitingDeleteConfirmation) {
+            if (isConfirmDeleteReply(normalized)) {
+                deleteConfirmedCandidate()
+                return "ठीक है सर, उसको डिलीट किया जा रहा है।"
+            }
+            if (isCancelDeleteReply(normalized)) {
+                clearDeleteConfirmationState()
+                return "ठीक है सर, डिलीट नहीं किया गया है।"
+            }
+            clearDeleteConfirmationState()
+        }
+
+        if (isTargetedDeleteRequest(normalized)) {
+            val preferPrevious = "उससे पहले वाली" in normalized || "पहले वाली" in normalized
+            return prepareDeleteConfirmationPrompt(preferPrevious)
+        }
+
+        if (isDeleteCommand(normalized)) {
+            deleteLastSavedOrDiscussedMemory()
+            return "Yes sir, ise delete kiya ja raha hai."
+        }
+
         if (deferredAction != null && isAfterEmotionFollowUp(normalized)) {
             savePhraseIfNew(cleanInput)
             return executeDeferredAction(online)
@@ -448,9 +710,10 @@ class MarcoFeatures(private val context: Context) {
         if (isAskingForCurrentQuestionAnswer(normalized)) {
             val targetQ = lastDiscussedQuestion ?: pendingQuestion
             if (!targetQ.isNullOrBlank()) {
-                val found = findTrainedAnswer(normalizeText(targetQ))
-                if (found != null) {
-                    return "जी सर... इस प्रश्न का उत्तर है... $found..."
+                val foundPair = findTrainedPair(normalizeText(targetQ))
+                if (foundPair != null) {
+                    lastPresentedQaPair = foundPair
+                    return "जी सर... इस प्रश्न का उत्तर है... ${foundPair.second}..."
                 }
                 return noDataActiveReply(targetQ)
             }
@@ -468,18 +731,28 @@ class MarcoFeatures(private val context: Context) {
                     ("प्रश्न" in normalized || "उत्तर" in normalized || "sawal" in normalized || "jawab" in normalized || "uttar" in normalized)))
         ) {
             val (q, a) = lastSavedPair!!
+            lastPresentedQaPair = q to a
             return "जी सर... प्रश्न है... $q... और उत्तर है... $a..."
+        }
+
+        if (isQuestionPrompt(normalized)) {
+            pendingQuestion = null
+            trainingStage = "WAITING_QUESTION"
+            return "जी सर... कृपया प्रश्न बताइए..."
         }
 
         val lateAnswer = parseLateAnswer(cleanInput)
         if (lateAnswer != null) {
             val (targetQ, targetA) = lateAnswer
+            pendingQuestion = null
+            trainingStage = "NONE"
             val exactAlreadyTrained = isExactPairAlreadyTrained(targetQ, targetA)
             savePhraseIfNew(targetQ)
             savePhraseIfNew(targetA)
             return if (exactAlreadyTrained) {
                 lastDiscussedQuestion = targetQ
                 lastSavedPair = targetQ to targetA
+                lastPresentedQaPair = targetQ to targetA
                 alreadyExistsMessage(targetA)
             } else {
                 trainQuestionAnswer(targetQ, targetA)
@@ -496,6 +769,7 @@ class MarcoFeatures(private val context: Context) {
             return if (exactAlreadyTrained) {
                 lastDiscussedQuestion = q
                 lastSavedPair = q to cleanInput
+                lastPresentedQaPair = q to cleanInput
                 alreadyExistsMessage(cleanInput)
             } else {
                 trainQuestionAnswer(q, cleanInput)
@@ -504,9 +778,6 @@ class MarcoFeatures(private val context: Context) {
         }
 
         if (trainingStage == "WAITING_QUESTION") {
-            if (isQuestionPrompt(normalized)) {
-                return "जी सर... मैंने इसे प्रश्न के रूप में याद रख लिया है..."
-            }
             val alreadyExists = isQuestionAlreadyTrained(cleanInput) || isPhraseAlreadyStored(cleanInput)
             pendingQuestion = cleanInput
             lastDiscussedQuestion = cleanInput
@@ -519,25 +790,21 @@ class MarcoFeatures(private val context: Context) {
             }
         }
 
-        if (isQuestionPrompt(normalized)) {
-            trainingStage = "WAITING_QUESTION"
-            pendingQuestion = null
-            return "जी सर... कृपया प्रश्न बताइए..."
-        }
-
         val wasAlreadyStored = isPhraseAlreadyStored(cleanInput)
         savePhraseIfNew(cleanInput)
 
-        val trainedReply = findTrainedAnswer(normalized)
-        if (trainedReply != null) {
+        val trainedPair = findTrainedPair(normalized)
+        if (trainedPair != null) {
             lastDiscussedQuestion = cleanInput
-            return trainedReply
+            lastPresentedQaPair = trainedPair
+            return trainedPair.second
         }
 
         if (isAskingKnowingAddressOrFact(normalized)) {
             val addressAnswer = findTrainedAnswer("पता") ?: findTrainedAnswer("address")
             if (addressAnswer != null) {
                 lastDiscussedQuestion = "पता"
+                lastPresentedQaPair = "पता" to addressAnswer
                 return "जी सर... यह पता सेव है... $addressAnswer..."
             }
             return noDataActiveReply("पता")
@@ -555,7 +822,7 @@ class MarcoFeatures(private val context: Context) {
 
         if (dateKeywords.any { it in normalized }) {
             val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
-            return "सर... तारीख देखी जा रहा है... आज तारीख है... $dateNow..."
+            return "सर... तारीख देखी जा रही है... आज तारीख है... $dateNow..."
         }
 
         val marcoReply = handleMarcoSelfRules(normalized, online)
