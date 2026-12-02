@@ -50,7 +50,26 @@ class MarcoFeatures(private val context: Context) {
     )
 
     private val greetingKeywords = listOf(
-        "hello", "hi", "namaste", "नमस्ते", "सलाम", "आदाब", "marco", "marko", "मार्को"
+        "hello", "hi", "namaste", "नमस्ते", "सलाम", "आदाब"
+    )
+
+    private val activeCheckPhrases = listOf(
+        "क्या मार्को आप एक्टिव हो",
+        "क्या मार्को तुम एक्टिव हो",
+        "क्या सर आप एक्टिव हो",
+        "क्या आप एक्टिव हो",
+        "क्या तुम एक्टिव हो",
+        "मार्को आप एक्टिव हो",
+        "मार्को तुम एक्टिव हो",
+        "kya marco aap active ho",
+        "kya marco tum active ho",
+        "kya marko aap active ho",
+        "kya marko tum active ho",
+        "kya aap active ho",
+        "kya tum active ho",
+        "marco kya aap active ho",
+        "marco kya tum active ho",
+        "are you active"
     )
 
     private val howAreYouKeywords = listOf(
@@ -167,8 +186,17 @@ class MarcoFeatures(private val context: Context) {
         return bestAnswer
     }
 
+    private fun isAskingActiveStatus(normalized: String): Boolean {
+        if (activeCheckPhrases.any { it in normalized }) return true
+        val hasActiveWord = "active" in normalized || "एक्टिव" in normalized
+        val asksStatus = "क्या" in normalized || "kya" in normalized ||
+            "हो" in normalized || "hain" in normalized || "ho" in normalized || "hai" in normalized
+        return hasActiveWord && asksStatus
+    }
+
     private fun detectActionType(normalized: String): String {
         return when {
+            isAskingActiveStatus(normalized) -> "ACTIVE_CHECK"
             timeKeywords.any { it in normalized } -> "TIME"
             dayKeywords.any { it in normalized } -> "DAY"
             dateKeywords.any { it in normalized } -> "DATE"
@@ -214,6 +242,8 @@ class MarcoFeatures(private val context: Context) {
         deferredRawQuery = null
 
         val resultText = when {
+            action == "ACTIVE_CHECK" ->
+                "Yes sir, I am active."
             action == "TIME" -> {
                 val timeNow = SimpleDateFormat("hh:mm a", Locale("hi", "IN")).format(Date())
                 "सर... टाइम देखा जा रहा है... सर अभी टाइम हो गया है... $timeNow..."
@@ -229,12 +259,11 @@ class MarcoFeatures(private val context: Context) {
             action == "HOW_ARE_YOU" ->
                 "सर... मैं बिल्कुल ठीक हूँ... बताइए... कैसे मदद करूँ..."
             action == "GREETING" ->
-                if (online) "Hello Aamir Hussain... Marco is online and ready..."
-                else "Hello Aamir Hussain... Marco is offline and ready..."
+                "जी सर... बताइए, मैं आपकी क्या मदद करूँ..."
             action.startsWith("GENERAL_QUERY:") -> {
                 val qKey = action.removePrefix("GENERAL_QUERY:")
                 val found = findTrainedAnswer(qKey)
-                found ?: "सर... हमारे पास इसका कोई डाटा नहीं है... अगर आप यह डाटा देना चाहते हैं... तो मैं एक्टिव हूँ... मैं सेव कर लूँगा..."
+                found ?: "Sir, yeh cheez mujhe nahi mila."
             }
             else -> "सर... आपका काम पूरा किया जा रहा है..."
         }
@@ -259,7 +288,7 @@ class MarcoFeatures(private val context: Context) {
             pendingQuestion = questionForSlot
             trainingStage = "WAITING_ANSWER"
         }
-        return "सर... हमारे पास इसका कोई डाटा नहीं है... अगर आप यह डाटा देना चाहते हैं... तो मैं एक्टिव हूँ... मैं सेव कर लूँगा..."
+        return "Sir, yeh cheez mujhe nahi mila."
     }
 
     private fun parseLateAnswer(raw: String): Pair<String, String>? {
@@ -359,6 +388,10 @@ class MarcoFeatures(private val context: Context) {
     }
 
     private fun handleMarcoSelfRules(normalized: String, online: Boolean): String? {
+        if (isAskingActiveStatus(normalized)) {
+            return "Yes sir, I am active."
+        }
+
         val isMarcoHowAreYou = howAreYouKeywords.any { it in normalized } &&
             ("marco" in normalized || "marko" in normalized || "मार्को" in normalized ||
                 "tum" in normalized || "aap" in normalized || "तुम" in normalized || "आप" in normalized)
@@ -367,13 +400,12 @@ class MarcoFeatures(private val context: Context) {
             return "मैं ठीक हूँ सर... बताइए... कैसे मदद करूँ..."
         }
 
-        if ("hello" in normalized || "hi" in normalized || "marco" in normalized ||
-            "marko" in normalized || "मार्को" in normalized) {
-            return if (online) {
-                "Hello Aamir Hussain... Marco is online and ready..."
-            } else {
-                "Hello Aamir Hussain... Marco is offline and ready..."
-            }
+        val words = tokensOf(normalized)
+        val isPureGreeting = words.isNotEmpty() && words.all {
+            it in setOf("hello", "hi", "namaste", "नमस्ते", "सलाम", "आदाब", "marco", "marko", "मार्को", "sir", "सर")
+        }
+        if (isPureGreeting) {
+            return "जी सर... बताइए, मैं क्या मदद करूँ..."
         }
 
         return null
@@ -492,11 +524,6 @@ class MarcoFeatures(private val context: Context) {
             return noDataActiveReply("पता")
         }
 
-        val marcoReply = handleMarcoSelfRules(normalized, online)
-        if (marcoReply != null) {
-            return marcoReply
-        }
-
         if (timeKeywords.any { it in normalized }) {
             val timeNow = SimpleDateFormat("hh:mm a", Locale("hi", "IN")).format(Date())
             return "सर... टाइम देखा जा रहा है... सर अभी टाइम हो गया है... $timeNow..."
@@ -510,6 +537,11 @@ class MarcoFeatures(private val context: Context) {
         if (dateKeywords.any { it in normalized }) {
             val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
             return "सर... तारीख देखी जा रही है... आज तारीख है... $dateNow..."
+        }
+
+        val marcoReply = handleMarcoSelfRules(normalized, online)
+        if (marcoReply != null) {
+            return marcoReply
         }
 
         if (wasAlreadyStored) {
