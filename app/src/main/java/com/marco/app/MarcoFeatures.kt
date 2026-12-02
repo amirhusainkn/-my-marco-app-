@@ -610,7 +610,204 @@ class MarcoFeatures(private val context: Context) {
             "us prashn" in normalized || "us sawal" in normalized || "iska" in normalized
         return asksAnswerOrMeaning && refersQuestion
     }
+    private fun isAskingActiveStatus(normalized: String): Boolean {
+        val phrases = listOf(
+            "मार्को क्या तुम एक्टिव हो",
+            "क्या तुम एक्टिव हो मार्को",
+            "मार्को एक्टिव हो क्या",
+            "मार्को क्या तुम जाग रहे हो",
+            "मार्को क्या तुम सुन रहे हो",
+            "क्या तुम सुन रहे हो मार्को",
+            "मार्को तुम हो क्या",
+            "क्या मार्को तुम एक्टिव हो",
+            "marco kya tum active ho",
+            "kya tum active ho marco",
+            "marco active ho kya",
+            "marko kya tum active ho",
+            "kya marko tum active ho",
+            "marco are you active",
+            "are you active marco"
+        )
+        return phrases.any { it in normalized }
+    }
 
+    private fun isDeleteCommand(normalized: String): Boolean {
+        val triggers = listOf(
+            "डिलीट करो", "डिलीट कर दो", "डिलीट कर दें", "डिलीट करें",
+            "हटाओ", "हटा दो", "हटा दें", "हटाएं",
+            "मिटाओ", "मिटा दो", "मिटा दें",
+            "delete karo", "delete kar do", "delete kar den", "delete karen",
+            "hatao", "hata do", "hata den",
+            "mitao", "mitao do", "remove karo", "remove kar do"
+        )
+        return triggers.any { it in normalized }
+    }
+
+    private fun isTargetedDeleteRequest(normalized: String): Boolean {
+        val targets = listOf(
+            "पिछली वाली", "पिछला वाला", "पिछली बात", "पिछला सवाल", "पिछला जवाब",
+            "पहले वाली", "पहले वाला", "उससे पहले वाली", "उससे पहले वाला",
+            "जो अभी सेव किया", "जो अभी बताया", "जो अभी लिखा",
+            "pichli wali", "pichla wala", "pichli baat", "pichla sawal",
+            "pehle wali", "pehle wala", "usse pehle wali", "usse pehle wala"
+        )
+        return isDeleteCommand(normalized) && targets.any { it in normalized }
+    }
+
+    private fun isConfirmDeleteReply(normalized: String): Boolean {
+        val yesWords = listOf(
+            "हाँ", "हां", "जी हाँ", "जी हां", "कर दो", "कर दें", "डिलीट कर दो",
+            "हटा दो", "बिल्कुल", "सही है", "ओके", "ok", "yes", "haan", "ha",
+            "kar do", "kar den", "delete kar do", "hata do"
+        )
+        return yesWords.any { normalized == it || it in normalized }
+    }
+
+    private fun isCancelDeleteReply(normalized: String): Boolean {
+        val noWords = listOf(
+            "नहीं", "ना", "मत करो", "मत करिए", "रहने दो", "कैंसिल", "cancel",
+            "no", "nahi", "na", "mat karo", "mat kariye", "rehne do"
+        )
+        return noWords.any { normalized == it || it in normalized }
+    }
+
+    private fun prepareDeleteConfirmationPrompt(preferPrevious: Boolean): String {
+        val pairToDelete = if (preferPrevious) {
+            lastSavedPair ?: lastPresentedQaPair
+        } else {
+            lastPresentedQaPair ?: lastSavedPair
+        }
+        if (pairToDelete != null) {
+            pendingDeleteQuestion = pairToDelete.first
+            pendingDeleteAnswer = pairToDelete.second
+            awaitingDeleteConfirmation = true
+            return "जी सर, क्या मैं '${pairToDelete.first}' का यह उत्तर '${pairToDelete.second}' डिलीट कर दूँ?"
+        }
+        return "जी सर, डिलीट करने के लिए कोई पिछला सवाल-जवाब नहीं मिला।"
+    }
+
+    private fun prepareGeneralDeletePrompt(): String {
+        val pairToDelete = lastPresentedQaPair ?: lastSavedPair
+        if (pairToDelete != null) {
+            pendingDeleteQuestion = pairToDelete.first
+            pendingDeleteAnswer = pairToDelete.second
+            awaitingDeleteConfirmation = true
+            return "जी सर, क्या मैं '${pairToDelete.first}' वाला रिकॉर्ड डिलीट कर दूँ?"
+        }
+        return "जी सर, अभी डिलीट करने के लिए कोई सेव किया हुआ रिकॉर्ड नहीं दिख रहा है।"
+    }
+
+    private fun deleteConfirmedCandidate(): Boolean {
+        val targetQ = pendingDeleteQuestion
+        clearDeleteConfirmationState()
+        if (targetQ.isNullOrBlank()) return false
+        val targetNorm = normalizeText(targetQ)
+        val removed = trainedQaPairs.removeAll { normalizeText(it.first) == targetNorm }
+        if (removed) {
+            saveTrainedQaPairs()
+            if (lastSavedPair != null && normalizeText(lastSavedPair!!.first) == targetNorm) {
+                lastSavedPair = null
+            }
+            if (lastPresentedQaPair != null && normalizeText(lastPresentedQaPair!!.first) == targetNorm) {
+                lastPresentedQaPair = null
+            }
+        }
+        return removed
+    }
+
+    private fun isAskingForHelpHowToReply(normalized: String): Boolean {
+        val helpTriggers = listOf(
+            "कैसे जवाब दूँ", "कैसे जवाब दू", "कैसे बोलूँ", "कैसे बोलूं",
+            "क्या बोलूँ", "क्या बोलूं", "क्या जवाब दूँ", "क्या जवाब दू",
+            "कैसे रिप्लाई करूँ", "कैसे रिप्लाई करूं", "कैसे कहूँ", "कैसे कहूं",
+            "kaise jawab du", "kaise jawab dun", "kaise bolu", "kaise bolun",
+            "kya bolu", "kya bolun", "kya jawab du", "kaise reply karu",
+            "how to reply", "what should i say", "how should i reply"
+        )
+        return helpTriggers.any { it in normalized }
+    }
+
+    private fun extractRequestedLanguageForHelp(normalized: String): String? {
+        return when {
+            "इंग्लिश" in normalized || "अंग्रेजी" in normalized || "अंग्रेज़ी" in normalized ||
+                "english" in normalized || "angrezi" in normalized -> "en"
+            "उर्दू" in normalized || "urdu" in normalized -> "ur"
+            "हिंदी" in normalized || "हिन्दी" in normalized || "hindi" in normalized -> "hi"
+            else -> null
+        }
+    }
+
+    private fun buildSuggestedReplyByLanguage(lang: String, topic: String): String {
+        return when (lang) {
+            "en" -> when (topic) {
+                "WELL" -> "आप कह सकते हैं: 'I am doing well, thank you. How about you?'"
+                "PLAN" -> "आप कह सकते हैं: 'I have a busy schedule today, and I am focusing on my goals.'"
+                else -> "आप कह सकते हैं: 'I am doing well, thank you for asking.'"
+            }
+            "ur" -> when (topic) {
+                "WELL" -> "آپ کہہ سکتے ہیں: 'میں بالکل خیریت سے ہوں، آپ سنائیں؟'"
+                "PLAN" -> "آپ کہہ سکتے ہیں: 'آج کے لیے میرے کچھ خاص منصوبے ہیں جن پر میں کام کر رہا ہوں۔'"
+                else -> "آپ کہہ سکتے ہیں: 'میں بالکل ٹھیک ہوں، شکریہ۔'"
+            }
+            else -> when (topic) {
+                "WELL" -> "आप कह सकते हैं: 'मैं बिल्कुल ठीक हूँ, आप बताइए कैसे हैं?'"
+                "PLAN" -> "आप कह सकते हैं: 'आज मैंने अपने ज़रूरी कामों और आगे की तैयारी का प्लान बनाया है।'"
+                else -> "आप कह सकते हैं: 'मैं बिल्कुल ठीक हूँ, धन्यवाद।'"
+            }
+        }
+    }
+
+    private fun isMorningRoutineOrGoodbye(normalized: String): String? {
+        val morningPhrases = listOf(
+            "गुड मॉर्निंग", "सुप्रभात", "good morning", "subah bakhair", "सुबह बख़ैर"
+        )
+        if (morningPhrases.any { it in normalized }) {
+            return "गुड मॉर्निंग सर। आज का दिन आपके लिए अच्छा और बरकत वाला रहे।"
+        }
+
+        val goodbyePhrases = listOf(
+            "गुड बाय", "गुडबाय", "अलविदा", "चलता हूँ", "चलता हूं", "अब चलता हूँ",
+            "good bye", "goodbye", "bye", "alvida", "chalta hu", "chalta hoon"
+        )
+        if (goodbyePhrases.any { it in normalized }) {
+            return "ठीक है सर, अल्लाह हाफ़िज़। जब भी ज़रूरत हो, मैं यहाँ हूँ।"
+        }
+        return null
+    }
+
+    private fun handleWaitingChoiceReply(normalized: String, rawClean: String): String? {
+        if (waitingChoiceAction == null) return null
+        val act = waitingChoiceAction!!
+        val rawQ = waitingChoiceRawQuery
+        waitingChoiceAction = null
+        waitingChoiceRawQuery = null
+
+        val isChoiceTwo = "दो" in normalized || "2" in normalized || "दूसरा" in normalized ||
+            "सेव" in normalized || "save" in normalized || "याद" in normalized || "yaad" in normalized
+        if (isChoiceTwo && !rawQ.isNullOrBlank()) {
+            val qNorm = normalizeText(rawQ)
+            val alreadyExists = isQuestionAlreadyTrained(rawQ) || isPhraseAlreadyStored(rawQ)
+            pendingQuestion = rawQ
+            lastDiscussedQuestion = rawQ
+            trainingStage = "WAITING_ANSWER"
+            savePhraseIfNew(rawQ)
+            return if (alreadyExists) {
+                "${alreadyExistsMessage(findTrainedAnswer(qNorm))}। अब नया उत्तर बताना चाहें तो बताइए"
+            } else {
+                "जी सर, मैंने इसे प्रश्न के रूप में याद रख लिया है। अब इसका उत्तर बताइए"
+            }
+        }
+
+        val resultText = executeSingleAction(act, rawQ)
+        return "जी सर, मैंने आपका काम कर दिया। $resultText"
+    }
+
+    private fun askWaitingChoice(action: String, rawQuery: String): String {
+        waitingChoiceAction = action
+        waitingChoiceRawQuery = rawQuery
+        return "सर, अभी एक सवाल का जवाब बाकी था। बताइए—1. यह काम करूँ, या 2. इसे सेव करूँ?"
+    }
+    
     private fun isAskingKnowingAddressOrFact(normalized: String): Boolean {
         val variants = listOf(
             "मार्को यह पता है",
