@@ -88,6 +88,17 @@ class MarcoFeatures(private val context: Context) {
         "marco kya tum active ho",
         "are you active"
     )
+private var pendingDeleteQuestion: String? = null
+private var pendingDeleteAnswer: String? = null
+
+private var awaitingChoiceAction: String? = null
+private var awaitingChoiceRawQuery: String? = null
+
+private val trainedQaPairs: MutableList<Pair<String, String>> = mutableListOf()
+
+private fun saveTrainedQaPairs() {
+    // TODO: connect persistent storage if needed
+}
 
     private val howAreYouKeywords = listOf(
         "कैसे हो", "कैसे हैं", "क्या हाल", "हालचाल", "ठीक हो", "कैसे हो मार्को",
@@ -972,7 +983,7 @@ class MarcoFeatures(private val context: Context) {
             "प्लान" in normalized || "plan" in normalized || "दिन" in normalized -> "PLAN"
             else -> lastHelpTopic
         }
-        return buildSuggestedReplyByLanguage(requestedLang, topic)
+        return buildSuggestedReplyByLanguage(requestedLang ?: "hi", topic)
     }
 
     val morningReply = isMorningRoutineOrGoodbye(normalized)
