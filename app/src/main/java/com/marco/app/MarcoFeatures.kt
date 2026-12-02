@@ -123,6 +123,20 @@ class MarcoFeatures(private val context: Context) {
         return entries.any { it.startsWith("$qNorm::") }
     }
 
+    fun isExactPairAlreadyTrained(question: String, answer: String): Boolean {
+        val qNorm = normalizeText(question)
+        val aNorm = normalizeText(answer)
+        if (qNorm.isEmpty() || aNorm.isEmpty()) return false
+        val entries = prefs.getStringSet(qaKey, emptySet()) ?: return false
+        return entries.any { entry ->
+            val sep = entry.indexOf("::")
+            if (sep <= 0) return@any false
+            val savedQ = normalizeText(entry.substring(0, sep))
+            val savedA = normalizeText(entry.substring(sep + 2))
+            savedQ == qNorm && savedA == aNorm
+        }
+    }
+
     fun savePhraseIfNew(phrase: String): Boolean {
         val clean = phrase.trim()
         val normalized = normalizeText(clean)
@@ -272,11 +286,12 @@ class MarcoFeatures(private val context: Context) {
     }
 
     private fun alreadyExistsMessage(existingAnswer: String? = null): String {
-        return if (!existingAnswer.isNullOrBlank()) {
-            "सर... यह चीज़ हमारे पास मौजूद है... इसका उत्तर है... $existingAnswer..."
+        val base = if (!existingAnswer.isNullOrBlank()) {
+            "हाहा... सर, यह तो हमारे पास पहले से ही है... इसका उत्तर है... $existingAnswer..."
         } else {
-            "सर... यह चीज़ हमारे पास मौजूद है..."
+            "हाहा... सर, यह तो हमारे पास पहले से ही है..."
         }
+        return "$base थोड़ा दिल से अच्छा लगा कि आपने फिर याद दिलाया... हमारे पास इसको दोबारा सेव करने की ज़रूरत नहीं है..."
     }
 
     private fun newlySavedMessage(question: String, answer: String): String {
@@ -459,27 +474,31 @@ class MarcoFeatures(private val context: Context) {
         val lateAnswer = parseLateAnswer(cleanInput)
         if (lateAnswer != null) {
             val (targetQ, targetA) = lateAnswer
-            val alreadyTrained = isQuestionAlreadyTrained(targetQ)
+            val exactAlreadyTrained = isExactPairAlreadyTrained(targetQ, targetA)
             savePhraseIfNew(targetQ)
             savePhraseIfNew(targetA)
-            trainQuestionAnswer(targetQ, targetA)
-            return if (alreadyTrained) {
+            return if (exactAlreadyTrained) {
+                lastDiscussedQuestion = targetQ
+                lastSavedPair = targetQ to targetA
                 alreadyExistsMessage(targetA)
             } else {
+                trainQuestionAnswer(targetQ, targetA)
                 newlySavedMessage(targetQ, targetA)
             }
         }
 
         if (trainingStage == "WAITING_ANSWER" && pendingQuestion != null) {
             val q = pendingQuestion!!
-            val alreadyTrained = isQuestionAlreadyTrained(q)
+            val exactAlreadyTrained = isExactPairAlreadyTrained(q, cleanInput)
             pendingQuestion = null
             trainingStage = "NONE"
             savePhraseIfNew(cleanInput)
-            trainQuestionAnswer(q, cleanInput)
-            return if (alreadyTrained) {
+            return if (exactAlreadyTrained) {
+                lastDiscussedQuestion = q
+                lastSavedPair = q to cleanInput
                 alreadyExistsMessage(cleanInput)
             } else {
+                trainQuestionAnswer(q, cleanInput)
                 newlySavedMessage(q, cleanInput)
             }
         }
@@ -536,7 +555,7 @@ class MarcoFeatures(private val context: Context) {
 
         if (dateKeywords.any { it in normalized }) {
             val dateNow = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN")).format(Date())
-            return "सर... तारीख देखी जा रही है... आज तारीख है... $dateNow..."
+            return "सर... तारीख देखी जा रहा है... आज तारीख है... $dateNow..."
         }
 
         val marcoReply = handleMarcoSelfRules(normalized, online)
