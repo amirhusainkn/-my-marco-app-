@@ -714,7 +714,12 @@ class MarcoFeatures(private val context: Context) {
         }
         return removed
     }
-
+    private fun clearDeleteConfirmationState() {
+        awaitingDeleteConfirmation = false
+        pendingDeleteQuestion = null
+        pendingDeleteAnswer = null
+    }
+    
     private fun isAskingForHelpHowToReply(normalized: String): Boolean {
         val helpTriggers = listOf(
             "कैसे जवाब दूँ", "कैसे जवाब दू", "कैसे बोलूँ", "कैसे बोलूं",
