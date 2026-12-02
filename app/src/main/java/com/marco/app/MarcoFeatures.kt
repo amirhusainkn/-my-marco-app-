@@ -476,5 +476,251 @@ class MarcoFeatures(private val context: Context) {
                 if (foundPair != null) {
                     lastPresentedQaPair = foundPair
                     foundPair.second
+          } else {
+                    "Sir, yeh cheez mujhe nahi mila."
+                }
+            }
+            else -> {
+                val q = rawQuery?.trim().orEmpty()
+                if (q.isNotEmpty()) {
+                    val foundPair = findTrainedPair(normalizeText(q))
+                    if (foundPair != null) {
+                        lastPresentedQaPair = foundPair
+                        foundPair.second
+                    } else {
+                        "Sir, yeh cheez mujhe nahi mila."
+                    }
                 } else {
-                   
+                    "Sir, yeh cheez mujhe nahi mila."
+                }
+            }
+        }
+    }
+   fun handleCommand(rawCommand: String): String {
+    val cleanInput = rawCommand.trim()
+    val normalized = normalizeText(cleanInput)
+    if (normalized.isEmpty()) {
+        return noDataActiveReply()
+    }
+
+    val langSwitchReply = handleLanguageSwitchCommand(normalized)
+    if (langSwitchReply != null) {
+        return langSwitchReply
+    }
+
+    val waitingChoiceResponse = handleWaitingChoiceReply(normalized, cleanInput)
+    if (waitingChoiceResponse != null) {
+        return waitingChoiceResponse
+    }
+
+    if (awaitingDeleteConfirmation) {
+        if (isConfirmDeleteReply(normalized)) {
+            deleteConfirmedCandidate()
+            return "ठीक है सर, उसको डिलीट किया जा रहा है।"
+        }
+        if (isCancelDeleteReply(normalized)) {
+            clearDeleteConfirmationState()
+            return "ठीक है सर, डिलीट नहीं किया गया है।"
+        }
+        clearDeleteConfirmationState()
+    }
+
+    if (isTargetedDeleteRequest(normalized)) {
+        val preferPrevious = "उससे पहले वाली" in normalized || "पहले वाली" in normalized
+        return prepareDeleteConfirmationPrompt(preferPrevious)
+    }
+
+    if (isDeleteCommand(normalized)) {
+        return prepareGeneralDeletePrompt()
+    }
+
+    if (isAskingForHelpHowToReply(normalized)) {
+        val requestedLang = extractRequestedLanguageForHelp(normalized)
+            ?: when (speakerRef?.getLanguageMode()) {
+                "en" -> "en"
+                "ur" -> "ur"
+                else -> "hi"
+            }
+        val topic = when {
+            "ठीक" in normalized || "हाल" in normalized || "well" in normalized -> "WELL"
+            "प्लान" in normalized || "plan" in normalized || "दिन" in normalized -> "PLAN"
+            else -> lastHelpTopic
+        }
+        return buildSuggestedReplyByLanguage(requestedLang, topic)
+    }
+
+    val morningReply = isMorningRoutineOrGoodbye(normalized)
+    if (morningReply != null) {
+        return morningReply
+    }
+
+    if (isAskingWhatLearned(normalized)) {
+        return buildWhatLearnedReport()
+    }
+
+    if (isAskingFreeStorage(normalized)) {
+        return buildFreeStorageReply()
+    }
+
+    val saveFactPair = extractSaveFactCommand(cleanInput)
+    if (saveFactPair != null) {
+        val (q, a) = saveFactPair
+        val exactAlreadyTrained = isExactPairAlreadyTrained(q, a)
+        savePhraseIfNew(cleanInput)
+        savePhraseIfNew(a)
+        pendingQuestion = null
+        trainingStage = "NONE"
+        return if (exactAlreadyTrained) {
+            lastDiscussedQuestion = q
+            lastSavedPair = q to a
+            lastPresentedQaPair = q to a
+            alreadyExistsMessage(a)
+        } else {
+            trainQuestionAnswer(q, a)
+            newlySavedMessage(q, a)
+        }
+    }
+
+    if (deferredAction != null && isAfterEmotionFollowUp(normalized)) {
+        savePhraseIfNew(cleanInput)
+        return executeDeferredAction()
+    }
+
+    if (isEmotionalBrotherCall(normalized)) {
+        savePhraseIfNew(cleanInput)
+        return buildEmotionalResponseAndHoldAction(normalized, cleanInput)
+    }
+
+    if (isAskingForCurrentQuestionAnswer(normalized)) {
+        val targetQ = lastDiscussedQuestion ?: pendingQuestion
+        if (!targetQ.isNullOrBlank()) {
+            val foundPair = findTrainedPair(normalizeText(targetQ))
+            if (foundPair != null) {
+                lastPresentedQaPair = foundPair
+                return "जी सर, इस प्रश्न का उत्तर है ${foundPair.second}"
+            }
+            return noDataActiveReply(targetQ)
+        }
+        return noDataActiveReply()
+    }
+
+    val repeatVariants = listOf(
+        "प्रश्न और उत्तर सुनाओ", "सवाल और जवाब बताओ मार्को",
+        "जो सेव किया है वह सुनाओ", "सेव किया हुआ प्रश्न उत्तर बताओ",
+        "मार्को प्रश्न उत्तर सुनाओ", "क्या सेव किया था बताओ"
+    )
+    if (lastSavedPair != null &&
+        (repeatVariants.any { it in normalized } ||
+            (("सुना" in normalized || "बताओ" in normalized || "sunao" in normalized || "batao" in normalized) &&
+                ("प्रश्न" in normalized || "उत्तर" in normalized || "sawal" in normalized || "jawab" in normalized || "uttar" in normalized)))
+    ) {
+        val (q, a) = lastSavedPair!!
+        lastPresentedQaPair = q to a
+        return "जी सर, प्रश्न है $q और उत्तर है $a"
+    }
+
+    if (isQuestionPrompt(normalized)) {
+        pendingQuestion = null
+        trainingStage = "WAITING_QUESTION"
+        return "जी सर, कृपया प्रश्न बताइए"
+    }
+
+    val lateAnswer = parseLateAnswer(cleanInput)
+    if (lateAnswer != null) {
+        val (targetQ, targetA) = lateAnswer
+        pendingQuestion = null
+        trainingStage = "NONE"
+        val exactAlreadyTrained = isExactPairAlreadyTrained(targetQ, targetA)
+        savePhraseIfNew(targetQ)
+        savePhraseIfNew(targetA)
+        return if (exactAlreadyTrained) {
+            lastDiscussedQuestion = targetQ
+            lastSavedPair = targetQ to targetA
+            lastPresentedQaPair = targetQ to targetA
+            alreadyExistsMessage(targetA)
+        } else {
+            trainQuestionAnswer(targetQ, targetA)
+            newlySavedMessage(targetQ, targetA)
+        }
+    }
+
+    if (trainingStage == "WAITING_ANSWER" && pendingQuestion != null) {
+        if (looksLikeStandaloneCommandOrQuestion(normalized)) {
+            val action = detectActionType(normalized)
+            return askWaitingChoice(action, cleanInput)
+        }
+        val q = pendingQuestion!!
+        val exactAlreadyTrained = isExactPairAlreadyTrained(q, cleanInput)
+        pendingQuestion = null
+        trainingStage = "NONE"
+        savePhraseIfNew(cleanInput)
+        return if (exactAlreadyTrained) {
+            lastDiscussedQuestion = q
+            lastSavedPair = q to cleanInput
+            lastPresentedQaPair = q to cleanInput
+            alreadyExistsMessage(cleanInput)
+        } else {
+            trainQuestionAnswer(q, cleanInput)
+            newlySavedMessage(q, cleanInput)
+        }
+    }
+
+    if (trainingStage == "WAITING_QUESTION") {
+        val alreadyExists = isQuestionAlreadyTrained(cleanInput) || isPhraseAlreadyStored(cleanInput)
+        pendingQuestion = cleanInput
+        lastDiscussedQuestion = cleanInput
+        trainingStage = "WAITING_ANSWER"
+        savePhraseIfNew(cleanInput)
+        return if (alreadyExists) {
+            "${alreadyExistsMessage(findTrainedAnswer(normalized))}। अब नया उत्तर बताना चाहें तो बताइए"
+        } else {
+            "जी सर, मैंने इसे प्रश्न के रूप में याद रख लिया है। अब इसका उत्तर बताइए"
+        }
+    }
+
+    val wasAlreadyStored = isPhraseAlreadyStored(cleanInput)
+    savePhraseIfNew(cleanInput)
+
+    val trainedPair = findTrainedPair(normalized)
+    if (trainedPair != null) {
+        lastDiscussedQuestion = cleanInput
+        lastPresentedQaPair = trainedPair
+        return trainedPair.second
+    }
+
+    if (isAskingKnowingAddressOrFact(normalized)) {
+        val addressAnswer = findTrainedAnswer("पता") ?: findTrainedAnswer("address")
+        if (addressAnswer != null) {
+            lastDiscussedQuestion = "पता"
+            lastPresentedQaPair = "पता" to addressAnswer
+            return "जी सर, यह पता सेव है $addressAnswer"
+        }
+        return noDataActiveReply("पता")
+    }
+
+    if (timeKeywords.any { it in normalized }) {
+        return formatTimeReply()
+    }
+
+    if (dayKeywords.any { it in normalized }) {
+        return formatDayReply()
+    }
+
+    if (dateKeywords.any { it in normalized }) {
+        return formatDateReply()
+    }
+
+    val marcoReply = handleMarcoSelfRules(normalized)
+    if (marcoReply != null) {
+        return marcoReply
+    }
+
+    if (wasAlreadyStored) {
+        pendingQuestion = cleanInput
+        trainingStage = "WAITING_ANSWER"
+        return alreadyExistsMessage()
+    }
+
+    return noDataActiveReply(cleanInput)
+}
+}
