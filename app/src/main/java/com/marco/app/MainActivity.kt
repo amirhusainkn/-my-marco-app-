@@ -124,6 +124,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             )
+
+            if (::features.isInitialized && ::speaker.isInitialized) {
+                features.attachSpeaker(speaker)
+            }
         } catch (e: Exception) {
             statusText.text = "Startup issue: ${e.message}"
             addChatBubble("Startup error: ${e.localizedMessage ?: e.message}", isUser = false)
