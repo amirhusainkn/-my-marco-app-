@@ -19,6 +19,7 @@ class MarcoFeatures(private val context: Context) {
     private var pendingQuestion: String? = null
     private var lastDiscussedQuestion: String? = null
     private var lastSavedPair: Pair<String, String>? = null
+    private var lastHelpTopic: String? = null
 
     private var deferredAction: String? = null
     private var deferredRawQuery: String? = null
@@ -221,43 +222,112 @@ class MarcoFeatures(private val context: Context) {
     private fun stripLeadingMarcoCall(text: String): String {
         return text.trim()
             .replace(
-                Regex("^(?:bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)+", RegexOption.IGNORE_CASE),
+                Regex(
+                    "^(?:dekho[,\\s]+|देखो[,\\s]+|bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+|marco dekho[,\\s]+|मार्को देखो[,\\s]+|marko dekho[,\\s]+)+",
+                    RegexOption.IGNORE_CASE
+                ),
                 ""
             )
             .trim()
     }
 
+    private fun cleanTrailingSaveOrTimePhrases(text: String): String {
+        return text.trim()
+            .replace(
+                Regex(
+                    "(?:[,\\s]+)?(?:waqt aane par iska jawab batana|waqt aane par iska جواب batana|waqt aane par jawab batana|वक्त आने पर इसे इसका जवाब बताना|वक़्त आने पर इसे इसका जवाब बताना|वक्त आने पर इसका जवाब बताना|वक़्त आने पर इसका जवाब बताना|वक्त आने पर जवाब बताना|वक़्त आने पर जवाब बताना)$",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .removeSuffix(",")
+            .trim()
+    }
+
     private fun extractSaveFactCommand(raw: String): Pair<String, String>? {
-        val stripped = stripLeadingMarcoCall(raw)
-        val savePattern = Regex(
+        val trimmed = cleanTrailingSaveOrTimePhrases(raw.trim())
+
+        val prefixSaveRegex = Regex(
+            pattern = "^(?:dekho[,\\s]+|देखो[,\\s]+|bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|मार्को[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)*(?:yeh save karo|ye save karo|ise save karo|save karo|save kar lo|yeh yaad rakho|ye yaad rakho|yaad rakho|यह सेव करो|ये सेव करो|इसे सेव करो|सेव करो|सेव कर लो|यह याद रखो|ये याद रखो|याद रखो)[,\\s]+(?:yeh|ye|yah|यह|ये)?\\s*(.+)$",
+            options = setOf(RegexOption.IGNORE_CASE)
+        )
+
+        val suffixSaveRegex = Regex(
             pattern = "^(.+?)\\s*(?:,)?\\s*(?:yeh save karo|ye save karo|ise save karo|save karo|save kar lo|yeh yaad rakho|ye yaad rakho|yaad rakho|यह सेव करो|ये सेव करो|इसे सेव करो|सेव करो|सेव कर लो|यह याद रखो|ये याद रखो|याद रखो)$",
             options = setOf(RegexOption.IGNORE_CASE)
         )
-        val match = savePattern.find(stripped) ?: return null
-        val factRaw = match.groupValues[1].trim()
-            .removeSuffix(",")
-            .trim()
-        if (factRaw.isEmpty()) return null
 
+        val rawFactPart = when {
+            prefixSaveRegex.containsMatchIn(trimmed) -> {
+                prefixSaveRegex.find(trimmed)?.groupValues?.get(1)?.trim()
+            }
+            else -> {
+                val stripped = stripLeadingMarcoCall(trimmed)
+                suffixSaveRegex.find(stripped)?.groupValues?.get(1)?.trim()
+            }
+        }?.let { cleanTrailingSaveOrTimePhrases(it) }?.removeSuffix(",")?.removePrefix(",")?.trim()
+
+        if (rawFactPart.isNullOrEmpty()) return null
+
+        val factRaw = stripLeadingMarcoCall(rawFactPart)
         val factNorm = normalizeText(factRaw)
+
         val derivedQuestion = when {
-            "मेरा नाम" in factNorm || ("नाम" in factNorm && "आमिर" in factNorm) ->
+            "मेरा नाम" in factNorm || "mera naam" in factNorm || ("नाम" in factNorm && ("आमिर" in factNorm || "aamir" in factNorm)) ->
                 "मेरा नाम क्या है"
-            "रहता हूँ" in factNorm || "रहता हुं" in factNorm || "रहते हैं" in factNorm || "कन्नौज" in factNorm ->
+            "कहाँ रहता" in factNorm || "कहा रहता" in factNorm || "रहता हूँ" in factNorm || "रहता हुं" in factNorm || "रहते हैं" in factNorm || "कन्नौज" in factNorm || "kannauj" in factNorm ->
                 "मैं कहाँ रहता हूँ"
-            else ->
-                factRaw
+            "मेरा गांव" in factNorm || "मेरा गाँव" in factNorm || "mera gaon" in factNorm || "mera gaanv" in factNorm ->
+                "मेरे गांव का नाम क्या है"
+            else -> {
+                val meraTopicMatch = Regex("^(?:मेरा|mera)\\s+([\\p{L}\\p{N}_]+)\\s+(.+?)(?:\\s+(?:है|hain|hai))?$", RegexOption.IGNORE_CASE).find(factRaw)
+                if (meraTopicMatch != null) {
+                    val topic = meraTopicMatch.groupValues[1].trim()
+                    "मेरा $topic क्या है"
+                } else {
+                    factRaw
+                }
+            }
         }
 
         val formattedAnswer = when {
-            "मेरा नाम" in factNorm ->
-                factRaw.replace(Regex("^मेरा नाम\\s+", RegexOption.IGNORE_CASE), "आपका नाम ")
-                    .let { if (!it.endsWith("है")) "$it है" else it }
-                    .let { if (!it.startsWith("सर")) "सर $it" else it }
-            "कन्नौज में मैं रहता" in factNorm || "मैं कन्नौज में रहता" in factNorm ->
+            "मेरा नाम" in factNorm || "mera naam" in factNorm -> {
+                val hasHussain = "हुसैन" in factRaw || "hussain" in factNorm || "husain" in factNorm
+                if (hasHussain) {
+                    "तुम्हारा नाम आमिर हुसैन है"
+                } else {
+                    val cleanedNamePart = factRaw
+                        .replace(Regex("^(?:मेरा नाम है|मेरा नाम|mera naam hai|mera naam)\\s+", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("\\s+है$", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    if ("आमिर" in cleanedNamePart || "aamir" in normalizeText(cleanedNamePart)) {
+                        "तुम्हारा नाम आमिर हुसैन है"
+                    } else if (cleanedNamePart.isNotEmpty()) {
+                        "तुम्हारा नाम $cleanedNamePart है"
+                    } else {
+                        "तुम्हारा नाम आमिर हुसैन है"
+                    }
+                }
+            }
+            "कन्नौज" in factNorm || "kannauj" in factNorm ->
                 "सर आप कन्नौज में रहते हैं"
-            else ->
-                factRaw
+            else -> {
+                val meraGaonMatch = Regex("^(?:मेरा|mera)\\s+(?:गांव|गाँव|gaon|gaanv)\\s+(.+?)(?:\\s+(?:है|hain|hai))?$", RegexOption.IGNORE_CASE).find(factRaw)
+                val meraTopicMatch = Regex("^(?:मेरा|mera)\\s+([\\p{L}\\p{N}_]+)\\s+(.+?)(?:\\s+(?:है|hain|hai))?$", RegexOption.IGNORE_CASE).find(factRaw)
+                when {
+                    meraGaonMatch != null -> {
+                        val gaonName = meraGaonMatch.groupValues[1].trim()
+                        "आपके गांव का नाम $gaonName है"
+                    }
+                    meraTopicMatch != null -> {
+                        val topic = meraTopicMatch.groupValues[1].trim()
+                        val value = meraTopicMatch.groupValues[2].trim()
+                        "आपका $topic $value है"
+                    }
+                    else ->
+                        factRaw
+                }
+            }
         }
 
         return derivedQuestion to formattedAnswer
@@ -406,97 +476,4 @@ class MarcoFeatures(private val context: Context) {
                 if (foundPair != null) {
                     lastPresentedQaPair = foundPair
                     foundPair.second
-                } else {
-                    "Sir, yeh cheez mujhe nahi mila."
-                }
-            }
-            else -> {
-                val q = rawQuery?.trim().orEmpty()
-                if (q.isNotEmpty()) {
-                    val foundPair = findTrainedPair(normalizeText(q))
-                    if (foundPair != null) {
-                        lastPresentedQaPair = foundPair
-                        foundPair.second
-                    } else {
-                        "Sir, yeh cheez mujhe nahi mila."
-                    }
-                } else {
-                    "Sir, yeh cheez mujhe nahi mila."
-                }
-            }
-        }
-    }
-
-    private fun askWaitingChoice(action: String, rawCommand: String): String {
-        heldPendingAction = action
-        heldPendingRawQuery = rawCommand
-        awaitingWaitingChoice = true
-        return "सर, जो वेटिंग में है उसका जवाब चाहिए या पहले इसका? आप बताइए या दोनों एक साथ दे दूँ?"
-    }
-
-    private fun handleWaitingChoiceReply(normalized: String, cleanInput: String): String? {
-        if (!awaitingWaitingChoice) return null
-
-        val wantsBoth = "दोनों" in normalized || "dono" in normalized || "एक साथ" in normalized || "ek saath" in normalized
-        val wantsWaitingOnly = "वेटिंग" in normalized || "waiting" in normalized ||
-            "उसका" in normalized || "uska" in normalized || "पहला" in normalized || "pehla" in normalized
-        val wantsCurrentFirst = "पहले इसका" in normalized || "pehle iska" in normalized ||
-            "इसका" in normalized || "iska" in normalized || "यह" in normalized || "yeh" in normalized
-
-        val savedAction = heldPendingAction
-        val savedRaw = heldPendingRawQuery
-        val qForWaiting = pendingQuestion
-
-        awaitingWaitingChoice = false
-        heldPendingAction = null
-        heldPendingRawQuery = null
-
-        if (wantsBoth) {
-            val currentReply = if (savedAction != null) executeSingleAction(savedAction, savedRaw) else ""
-            val waitingPrompt = if (!qForWaiting.isNullOrBlank()) {
-                "वेटिंग में '$qForWaiting' है, कृपया इसका उत्तर बताइए।"
-            } else {
-                "वेटिंग वाला सवाल बताइए।"
-            }
-            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
-            return "$currentReply $waitingPrompt".trim()
-        }
-
-        if (wantsWaitingOnly) {
-            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
-            return if (!qForWaiting.isNullOrBlank()) {
-                "ठीक है सर, वेटिंग में '$qForWaiting' है। इसका जवाब बताइए।"
-            } else {
-                "ठीक है सर, वेटिंग वाला जवाब बताइए।"
-            }
-        }
-
-        if (wantsCurrentFirst) {
-            val currentReply = if (savedAction != null) executeSingleAction(savedAction, savedRaw) else "ठीक है सर।"
-            trainingStage = if (!qForWaiting.isNullOrBlank()) "WAITING_ANSWER" else "NONE"
-            return currentReply
-        }
-
-        if (!qForWaiting.isNullOrBlank() && trainingStage == "WAITING_ANSWER") {
-            val q = qForWaiting
-            val exactAlreadyTrained = isExactPairAlreadyTrained(q, cleanInput)
-            pendingQuestion = null
-            trainingStage = "NONE"
-            savePhraseIfNew(cleanInput)
-            return if (exactAlreadyTrained) {
-                lastDiscussedQuestion = q
-                lastSavedPair = q to cleanInput
-                lastPresentedQaPair = q to cleanInput
-                alreadyExistsMessage(cleanInput)
-            } else {
-                trainQuestionAnswer(q, cleanInput)
-                newlySavedMessage(q, cleanInput)
-            }
-        }
-
-        return null
-    }
-
-    private fun looksLikeStandaloneCommandOrQuestion(normalized: String): Boolean {
-        if (isQuestionPrompt(normalized)) return true
-        if (isDeleteC
+             
