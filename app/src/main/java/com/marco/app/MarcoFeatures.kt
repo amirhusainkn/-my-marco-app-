@@ -982,7 +982,7 @@ private fun saveTrainedQaPairs() {
             "प्लान" in normalized || "plan" in normalized || "दिन" in normalized -> "PLAN"
             else -> lastHelpTopic
         }
-        return buildSuggestedReplyByLanguage(requestedLang ?: "hi", topic)
+        return buildSuggestedReplyByLanguage(requestedLang ?: "hi", topic) ?: ""
     }
 
     val morningReply = isMorningRoutineOrGoodbye(normalized)
