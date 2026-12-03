@@ -1160,3 +1160,4 @@ return (buildSuggestedReplyByLanguage(requestedLang ?: "hi", topic) ?: "").toStr
     return noDataActiveReply(cleanInput)
 }
 }
+}
