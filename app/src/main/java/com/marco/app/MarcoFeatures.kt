@@ -475,4 +475,21 @@ fun handleLanguageSwitchCommand(context: Context, rawText: String): String? {
         MarcoLanguage.ENGLISH -> "Yes sir, I will speak in English now."
         MarcoLanguage.URDU -> "جی سر، اب میں اردو میں بولوں گا۔"
     }
+}class MarcoFeatures(private val context: android.content.Context) {
+
+    private var speaker: MarcoSpeaker? = null
+
+    fun attachSpeaker(speaker: MarcoSpeaker) {
+        this.speaker = speaker
+    }
+
+    fun switchLanguage(rawText: String): String? {
+        return handleLanguageSwitchCommand(context, rawText)
+    }
+
+    fun getLanguage(): MarcoLanguage {
+        return getActiveMarcoLanguage(context)
+    }
 }
+
+
