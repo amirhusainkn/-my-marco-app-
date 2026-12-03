@@ -1145,4 +1145,3 @@ private fun saveTrainedQaPairs() {
     return noDataActiveReply(cleanInput)
 }
 }
-}
