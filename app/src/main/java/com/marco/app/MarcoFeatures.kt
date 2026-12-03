@@ -1,3 +1,10 @@
+import android.content.Context
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val MARCO_PREFS_NAME = "marco_memory_prefs"
+private const val QA_SET_KEY = "marco_saved_qa_entries"
 private const val LEARNED_DATE_PREFIX = "marco_learned_date_"
 
 private var pendingConfirmQuestion: String? = null
@@ -7,6 +14,9 @@ private var awaitingSaveConfirmation: Boolean = false
 private var pendingDeleteQuestion: String? = null
 private var pendingDeleteAnswer: String? = null
 private var awaitingDeleteConfirmation: Boolean = false
+
+private var lastSavedPair: Pair<String, String>? = null
+private var lastPresentedQaPair: Pair<String, String>? = null
 
 private val cancelSavePhrases = listOf(
     "नहीं मार्को", "नहीं सेव करना", "यह नहीं सेव करना", "इसे नहीं सेव करना",
@@ -41,55 +51,79 @@ private val learnedWhenPhrases = listOf(
     "kab seekha", "kab sikhaya", "kab bataya tha", "kab save kiya"
 )
 
-private fun currentDateLabel(): String {
-    val sdf = java.text.SimpleDateFormat("dd MMM yyyy", java.util.Locale("hi", "IN"))
-    return sdf.format(java.util.Date())
+private fun marcoPrefs(context: Context) =
+    context.applicationContext.getSharedPreferences(MARCO_PREFS_NAME, Context.MODE_PRIVATE)
+
+private fun normalizeMarcoText(input: String): String {
+    return input
+        .lowercase(Locale.ROOT)
+        .replace(Regex("[?？।!.,:;\"'\\-()\\[\\]{}]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
 
-private fun saveLearnedDateForQuestion(question: String) {
-    val normQ = normalizeText(question)
+private fun currentDateLabel(): String {
+    val sdf = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN"))
+    return sdf.format(Date())
+}
+
+private fun saveLearnedDateForQuestion(context: Context, question: String) {
+    val normQ = normalizeMarcoText(question)
     if (normQ.isBlank()) return
+    val prefs = marcoPrefs(context)
     val key = LEARNED_DATE_PREFIX + normQ.hashCode()
     if (!prefs.contains(key)) {
         prefs.edit().putString(key, currentDateLabel()).apply()
     }
 }
 
-private fun getLearnedDateForQuestion(question: String): String? {
-    val normQ = normalizeText(question)
+private fun getLearnedDateForQuestion(context: Context, question: String): String? {
+    val normQ = normalizeMarcoText(question)
     if (normQ.isBlank()) return null
-    return prefs.getString(LEARNED_DATE_PREFIX + normQ.hashCode(), null)
+    return marcoPrefs(context).getString(LEARNED_DATE_PREFIX + normQ.hashCode(), null)
 }
 
-private fun removeLearnedDateForQuestion(question: String) {
-    val normQ = normalizeText(question)
+private fun removeLearnedDateForQuestion(context: Context, question: String) {
+    val normQ = normalizeMarcoText(question)
     if (normQ.isBlank()) return
-    prefs.edit().remove(LEARNED_DATE_PREFIX + normQ.hashCode()).apply()
+    marcoPrefs(context).edit().remove(LEARNED_DATE_PREFIX + normQ.hashCode()).apply()
 }
 
-private fun isDuplicateEntry(question: String, answer: String): Boolean {
-    val qNorm = normalizeText(question)
-    val aNorm = normalizeText(answer)
-    val entries = prefs.getStringSet(qaKey, emptySet()) ?: return false
+private fun isDuplicateEntry(context: Context, question: String, answer: String): Boolean {
+    val qNorm = normalizeMarcoText(question)
+    val aNorm = normalizeMarcoText(answer)
+    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return false
     return entries.any { entry ->
         val sep = entry.indexOf("::")
         if (sep <= 0) false
         else {
-            val savedQ = normalizeText(entry.substring(0, sep))
-            val savedA = normalizeText(entry.substring(sep + 2))
+            val savedQ = normalizeMarcoText(entry.substring(0, sep))
+            val savedA = normalizeMarcoText(entry.substring(sep + 2))
             savedQ == qNorm && savedA == aNorm
         }
     }
 }
 
-private fun saveQaWithDate(question: String, answer: String): Boolean {
+private fun trainQuestionAnswerInternal(context: Context, question: String, answer: String) {
+    val prefs = marcoPrefs(context)
+    val currentSet = (prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()).toMutableSet()
+    val qNorm = normalizeMarcoText(question)
+    currentSet.removeAll { entry ->
+        val sep = entry.indexOf("::")
+        sep > 0 && normalizeMarcoText(entry.substring(0, sep)) == qNorm
+    }
+    currentSet.add("${question.trim()}::${answer.trim()}")
+    prefs.edit().putStringSet(QA_SET_KEY, currentSet).apply()
+}
+
+private fun saveQaWithDate(context: Context, question: String, answer: String): Boolean {
     val cleanQ = question.trim()
     val cleanA = answer.trim()
     if (cleanQ.isBlank() || cleanA.isBlank()) return false
-    if (isDuplicateEntry(cleanQ, cleanA)) return false
+    if (isDuplicateEntry(context, cleanQ, cleanA)) return false
 
-    trainQuestionAnswer(cleanQ, cleanA)
-    saveLearnedDateForQuestion(cleanQ)
+    trainQuestionAnswerInternal(context, cleanQ, cleanA)
+    saveLearnedDateForQuestion(context, cleanQ)
     lastSavedPair = cleanQ to cleanA
     lastPresentedQaPair = cleanQ to cleanA
     return true
@@ -115,18 +149,18 @@ private fun stripSpeakerPrefix(text: String): String {
 }
 
 private fun isAskOrQueryTone(rawText: String): Boolean {
-    val norm = normalizeText(rawText)
+    val norm = normalizeMarcoText(rawText)
     if (norm.endsWith("?") || norm.endsWith("？")) return true
     return askToneKeywords.any { kw ->
-        val kwNorm = normalizeText(kw)
+        val kwNorm = normalizeMarcoText(kw)
         kwNorm.isNotEmpty() && (norm == kwNorm || norm.startsWith("$kwNorm ") || norm.endsWith(" $kwNorm") || " $kwNorm " in " $norm ")
     }
 }
 
 private fun isLearnedWhenQuery(rawText: String): Boolean {
-    val norm = normalizeText(rawText)
+    val norm = normalizeMarcoText(rawText)
     return learnedWhenPhrases.any { phrase ->
-        val pNorm = normalizeText(phrase)
+        val pNorm = normalizeMarcoText(phrase)
         pNorm.isNotEmpty() && (pNorm in norm || norm in pNorm)
     }
 }
@@ -196,7 +230,7 @@ private fun applyCorrectionIfAny(rawInput: String): Pair<String, String>? {
         "यह मेरा नाम नहीं है", "ये मेरा नाम नहीं है", "मेरा नाम नहीं है",
         "बल्कि", "बदले में", "सही करो", "यह मेरे अब्बू का नाम", "मेरे अब्बू का नाम"
     )
-    val hasMarker = correctionMarkers.any { normalizeText(it) in normalizeText(trimmed) }
+    val hasMarker = correctionMarkers.any { normalizeMarcoText(it) in normalizeMarcoText(trimmed) }
     if (!hasMarker) return null
 
     val abbuMatch = Regex("(?:मेरे अब्बू का नाम|अब्बू का नाम)\\s+(.+?)(?:\\s+(?:है|तो अब सेव कर लो|सेव कर लो))?$", RegexOption.IGNORE_CASE)
@@ -224,9 +258,9 @@ private fun clearPendingSaveConfirmation() {
     awaitingSaveConfirmation = false
 }
 
-private fun handlePendingSaveConfirmation(rawInput: String): String? {
+private fun handlePendingSaveConfirmation(context: Context, rawInput: String): String? {
     if (!awaitingSaveConfirmation) return null
-    val norm = normalizeText(rawInput)
+    val norm = normalizeMarcoText(rawInput)
 
     val correctedPair = applyCorrectionIfAny(rawInput)
     if (correctedPair != null) {
@@ -234,7 +268,7 @@ private fun handlePendingSaveConfirmation(rawInput: String): String? {
     }
 
     val isCancel = cancelSavePhrases.any { phrase ->
-        val pNorm = normalizeText(phrase)
+        val pNorm = normalizeMarcoText(phrase)
         pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
     }
     if (isCancel) {
@@ -243,7 +277,7 @@ private fun handlePendingSaveConfirmation(rawInput: String): String? {
     }
 
     val isConfirm = confirmSavePhrases.any { phrase ->
-        val pNorm = normalizeText(phrase)
+        val pNorm = normalizeMarcoText(phrase)
         pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
     }
     if (isConfirm) {
@@ -251,7 +285,7 @@ private fun handlePendingSaveConfirmation(rawInput: String): String? {
         val a = pendingConfirmAnswer
         clearPendingSaveConfirmation()
         if (!q.isNullOrBlank() && !a.isNullOrBlank()) {
-            val saved = saveQaWithDate(q, a)
+            val saved = saveQaWithDate(context, q, a)
             return if (saved) {
                 "जी सर, सेव कर लिया है: '$a'।"
             } else {
@@ -264,16 +298,16 @@ private fun handlePendingSaveConfirmation(rawInput: String): String? {
     return "सर, बताइए—क्या मैं इसे सेव कर दूँ, या रहने दूँ?"
 }
 
-private fun findTrainedAnswerDirect(query: String): String? {
-    val qNorm = normalizeText(extractSubjectFromQuery(query))
-    val rawNorm = normalizeText(query)
-    val entries = prefs.getStringSet(qaKey, emptySet()) ?: return null
+private fun findTrainedAnswerDirect(context: Context, query: String): String? {
+    val qNorm = normalizeMarcoText(extractSubjectFromQuery(query))
+    val rawNorm = normalizeMarcoText(query)
+    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return null
 
     for (entry in entries) {
         val sep = entry.indexOf("::")
         if (sep <= 0) continue
         val originalQ = entry.substring(0, sep).trim()
-        val savedQ = normalizeText(originalQ)
+        val savedQ = normalizeMarcoText(originalQ)
         val savedA = entry.substring(sep + 2).trim()
 
         val matched = (qNorm.isNotEmpty() && (savedQ == qNorm || qNorm in savedQ || savedQ in qNorm)) ||
@@ -291,7 +325,7 @@ private fun formatUnknownSubjectMessage(rawQuery: String): String {
     val cleaned = stripSpeakerPrefix(rawQuery)
         .replace(Regex("[?？।!]+$"), "")
         .trim()
-    val normCleaned = normalizeText(cleaned)
+    val normCleaned = normalizeMarcoText(cleaned)
 
     val namazMatch = Regex(
         "(?:फज्र|फ़ज्र|जुहर|ज़ुहर|जोहर|असर|मगरिब|मग़रिब|इशा|जुमा|जुम्मा)\\s*(?:की|का|के)?\\s*(?:नमाज|नमाज़)",
@@ -316,7 +350,7 @@ private fun formatUnknownSubjectMessage(rawQuery: String): String {
     }
 }
 
-private fun answerLearnedWhenQuery(rawText: String): String {
+private fun answerLearnedWhenQuery(context: Context, rawText: String): String {
     val subject = extractSubjectFromQuery(rawText)
     val candidateQ = if (subject.isNotEmpty() && !subject.contains("कब") && !subject.contains("सीखा")) {
         if (subject.endsWith("क्या है")) subject else "$subject क्या है"
@@ -325,14 +359,14 @@ private fun answerLearnedWhenQuery(rawText: String): String {
     }
 
     if (!candidateQ.isNullOrBlank()) {
-        val dateStr = getLearnedDateForQuestion(candidateQ)
+        val dateStr = getLearnedDateForQuestion(context, candidateQ)
         if (!dateStr.isNullOrBlank()) {
             return "सर, आपने यह मुझे $dateStr को बताया था और मैं $dateStr को सीखा।"
         }
     }
 
-    val fallbackDate = lastPresentedQaPair?.first?.let { getLearnedDateForQuestion(it) }
-        ?: lastSavedPair?.first?.let { getLearnedDateForQuestion(it) }
+    val fallbackDate = lastPresentedQaPair?.first?.let { getLearnedDateForQuestion(context, it) }
+        ?: lastSavedPair?.first?.let { getLearnedDateForQuestion(context, it) }
     if (!fallbackDate.isNullOrBlank()) {
         return "सर, आपने यह मुझे $fallbackDate को बताया था और मैं $fallbackDate को सीखा।"
     }
@@ -346,32 +380,33 @@ private fun prepareGeneralDeletePrompt(): String {
         pendingDeleteQuestion = pairToDelete.first
         pendingDeleteAnswer = pairToDelete.second
         awaitingDeleteConfirmation = true
-        return "जी सर, क्या मैं '${pairToDelete.first}' वाला रिकॉर्ड मेमोरी से डिलीट कर दूँ?"
+        return "जी सर, क्या मैं '${pairToDelete.first}' वाला रिकॉर्ड मेमोरी से डिलीट कर دूँ?"
     }
     return "जी सर, अभी डिलीट करने के लिए कोई सेव किया हुआ रिकॉर्ड नहीं मिल रहा है।"
 }
 
-private fun deleteConfirmedCandidate(): Boolean {
+private fun deleteConfirmedCandidate(context: Context): Boolean {
     val targetQ = pendingDeleteQuestion
     clearDeleteConfirmationState()
     if (targetQ.isNullOrBlank()) return false
 
-    val targetNorm = normalizeText(targetQ)
-    val existingEntries = prefs.getStringSet(qaKey, emptySet()) ?: emptySet()
+    val targetNorm = normalizeMarcoText(targetQ)
+    val prefs = marcoPrefs(context)
+    val existingEntries = prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()
     val updatedEntries = existingEntries.filterNot { entry ->
         val sep = entry.indexOf("::")
         if (sep <= 0) false
-        else normalizeText(entry.substring(0, sep).trim()) == targetNorm
+        else normalizeMarcoText(entry.substring(0, sep).trim()) == targetNorm
     }.toSet()
 
     val removedFromPrefs = updatedEntries.size < existingEntries.size
     if (removedFromPrefs) {
-        prefs.edit().putStringSet(qaKey, updatedEntries).apply()
-        removeLearnedDateForQuestion(targetQ)
-        if (lastSavedPair != null && normalizeText(lastSavedPair!!.first) == targetNorm) {
+        prefs.edit().putStringSet(QA_SET_KEY, updatedEntries).apply()
+        removeLearnedDateForQuestion(context, targetQ)
+        if (lastSavedPair != null && normalizeMarcoText(lastSavedPair!!.first) == targetNorm) {
             lastSavedPair = null
         }
-        if (lastPresentedQaPair != null && normalizeText(lastPresentedQaPair!!.first) == targetNorm) {
+        if (lastPresentedQaPair != null && normalizeMarcoText(lastPresentedQaPair!!.first) == targetNorm) {
             lastPresentedQaPair = null
         }
     }
