@@ -135,27 +135,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sayAndShow(message: String) {
-        try {
-            if (::listener.isInitialized) {
-                listener.pauseListening()
+        if (isFinishing || isDestroyed) return
+
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                if (::listener.isInitialized) {
+                    listener.pauseListening()
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-        }
 
-        addChatBubble(message, isUser = false)
+            addChatBubble(message, isUser = false)
 
-        try {
-            if (::speaker.isInitialized) {
-                speaker.speak(message)
-            } else {
+            try {
+                if (::speaker.isInitialized) {
+                    speaker.speak(message)
+                } else {
+                    checkMicAndListen()
+                }
+            } catch (_: Exception) {
                 checkMicAndListen()
             }
-        } catch (_: Exception) {
-            checkMicAndListen()
         }
     }
 
     private fun checkMicAndListen() {
+        if (isFinishing || isDestroyed) return
         try {
             val granted = ContextCompat.checkSelfPermission(
                 this,
