@@ -709,21 +709,40 @@ private fun saveTrainedQaPairs() {
     }
 
     private fun deleteConfirmedCandidate(): Boolean {
-        val targetQ = pendingDeleteQuestion
-        clearDeleteConfirmationState()
-        if (targetQ.isNullOrBlank()) return false
-        val targetNorm = normalizeText(targetQ)
-        val removed = trainedQaPairs.removeAll { normalizeText(it.first) == targetNorm }
-        if (removed) {
-            saveTrainedQaPairs()
-            if (lastSavedPair != null && normalizeText(lastSavedPair!!.first) == targetNorm) {
-                lastSavedPair = null
-            }
-            if (lastPresentedQaPair != null && normalizeText(lastPresentedQaPair!!.first) == targetNorm) {
-                lastPresentedQaPair = null
-            }
+    val targetQ = pendingDeleteQuestion
+    clearDeleteConfirmationState()
+    if (targetQ.isNullOrBlank()) return false
+
+    val targetNorm = normalizeText(targetQ)
+    val removedFromList = trainedQaPairs.removeAll {
+        normalizeText(it.first) == targetNorm
+    }
+
+    val existingEntries = prefs.getStringSet(qaKey, emptySet()) ?: emptySet()
+    val updatedEntries = existingEntries.filterNot { entry ->
+        val sep = entry.indexOf("::")
+        if (sep <= 0) false
+        else normalizeText(entry.substring(0, sep).trim()) == targetNorm
+    }.toSet()
+
+    val removedFromPrefs = updatedEntries.size < existingEntries.size
+    if (removedFromPrefs) {
+        prefs.edit().putStringSet(qaKey, updatedEntries).apply()
+    }
+
+    val removed = removedFromList || removedFromPrefs
+    if (removed) {
+        saveTrainedQaPairs()
+        if (lastSavedPair != null && normalizeText(lastSavedPair!!.first) == targetNorm) {
+            lastSavedPair = null
         }
-        return removed
+        if (lastPresentedQaPair != null && normalizeText(lastPresentedQaPair!!.first) == targetNorm) {
+            lastPresentedQaPair = null
+        }
+    }
+    return removed
+    }
+    
     }
     private fun clearDeleteConfirmationState() {
         awaitingDeleteConfirmation = false
