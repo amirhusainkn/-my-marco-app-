@@ -418,3 +418,79 @@ private fun clearDeleteConfirmationState() {
     pendingDeleteQuestion = null
     pendingDeleteAnswer = null
 }
+import android.content.Context
+
+private const val MARCO_LANG_PREFS = "marco_language_prefs"
+private const val KEY_ACTIVE_LANG = "marco_active_language"
+
+enum class MarcoLanguage(
+    val code: String,
+    val assetFolder: String,
+    val labelHindi: String
+) {
+    HINDI("hi", "model-hi", "हिंदी"),
+    ENGLISH("en", "model-en-us", "इंग्लिश"),
+    URDU("ur", "model-ur", "उर्दू")
+}
+
+private fun marcoLangPrefs(context: Context) =
+    context.applicationContext.getSharedPreferences(MARCO_LANG_PREFS, Context.MODE_PRIVATE)
+
+fun getActiveMarcoLanguage(context: Context): MarcoLanguage {
+    val savedCode = marcoLangPrefs(context).getString(KEY_ACTIVE_LANG, MarcoLanguage.HINDI.code)
+    return MarcoLanguage.entries.firstOrNull { it.code == savedCode } ?: MarcoLanguage.HINDI
+}
+
+fun setActiveMarcoLanguage(context: Context, language: MarcoLanguage) {
+    marcoLangPrefs(context).edit().putString(KEY_ACTIVE_LANG, language.code).apply()
+}
+
+fun getMarcoModelAssetPath(context: Context): String {
+    return getActiveMarcoLanguage(context).assetFolder
+}
+
+fun isAssetFolderPresent(context: Context, folderName: String): Boolean {
+    return try {
+        val list = context.assets.list(folderName)
+        list != null && list.isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+fun handleLanguageSwitchCommand(context: Context, rawText: String): String? {
+    val norm = normalizeMarcoText(rawText)
+
+    val wantsHindi = listOf(
+        "हिंदी में बताओ", "हिंदी में बात करो", "हिंदी में बोलो", "हिंदी भाषा",
+        "hindi mein batao", "hindi me batao", "hindi mein baat karo", "hindi"
+    ).any { it in norm }
+
+    val wantsEnglish = listOf(
+        "इंग्लिश में बताओ", "इंग्लिश में बात करो", "इंग्लिश में बोलो", "अंग्रेजी में बताओ",
+        "english mein batao", "english me batao", "english mein baat karo", "english"
+    ).any { it in norm }
+
+    val wantsUrdu = listOf(
+        "उर्दू में बताओ", "उर्दू में बात करो", "उर्दू में बोलो", "उर्दू भाषा",
+        "urdu mein batao", "urdu me batao", "urdu mein baat karo", "urdu"
+    ).any { it in norm }
+
+    val targetLang = when {
+        wantsHindi -> MarcoLanguage.HINDI
+        wantsEnglish -> MarcoLanguage.ENGLISH
+        wantsUrdu -> MarcoLanguage.URDU
+        else -> null
+    } ?: return null
+
+    if (!isAssetFolderPresent(context, targetLang.assetFolder)) {
+        return "सर, अभी ${targetLang.labelHindi} (${targetLang.assetFolder}) की फाइल मौजूद नहीं है।"
+    }
+
+    setActiveMarcoLanguage(context, targetLang)
+    return when (targetLang) {
+        MarcoLanguage.HINDI -> "जी सर, अब मैं हिंदी में बात करूँगा।"
+        MarcoLanguage.ENGLISH -> "Yes sir, I will speak in English now."
+        MarcoLanguage.URDU -> "جی سر، اب میں اردو میں بات کروں گا۔"
+    }
+}
