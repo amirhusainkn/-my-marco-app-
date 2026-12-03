@@ -970,21 +970,6 @@ private fun saveTrainedQaPairs() {
         return prepareGeneralDeletePrompt()
     }
 
-    if (isAskingForHelpHowToReply(normalized)) {
-        val requestedLang = extractRequestedLanguageForHelp(normalized)
-            ?: when (speakerRef?.getLanguageMode()) {
-                "en" -> "en"
-                "ur" -> "ur"
-                else -> "hi"
-            }
-        val topic = when {
-            "ठीक" in normalized || "हाल" in normalized || "well" in normalized -> "WELL"
-            "प्लान" in normalized || "plan" in normalized || "दिन" in normalized -> "PLAN"
-            else -> lastHelpTopic
-        }
-return (buildSuggestedReplyByLanguage(requestedLang ?: "hi", topic) ?: "").toString()
-
-
     val morningReply = isMorningRoutineOrGoodbye(normalized)
     if (morningReply != null) {
         return morningReply
