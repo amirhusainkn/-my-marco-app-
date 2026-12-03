@@ -418,19 +418,17 @@ private fun clearDeleteConfirmationState() {
     pendingDeleteQuestion = null
     pendingDeleteAnswer = null
 }
-import android.content.Context
 
 private const val MARCO_LANG_PREFS = "marco_language_prefs"
 private const val KEY_ACTIVE_LANG = "marco_active_language"
 
 enum class MarcoLanguage(
     val code: String,
-    val assetFolder: String,
     val labelHindi: String
 ) {
-    HINDI("hi", "model-hi", "हिंदी"),
-    ENGLISH("en", "model-en-us", "इंग्लिश"),
-    URDU("ur", "model-ur", "उर्दू")
+    HINDI("hi", "हिंदी"),
+    ENGLISH("en", "इंग्लिश"),
+    URDU("ur", "उर्दू")
 }
 
 private fun marcoLangPrefs(context: Context) =
@@ -443,19 +441,6 @@ fun getActiveMarcoLanguage(context: Context): MarcoLanguage {
 
 fun setActiveMarcoLanguage(context: Context, language: MarcoLanguage) {
     marcoLangPrefs(context).edit().putString(KEY_ACTIVE_LANG, language.code).apply()
-}
-
-fun getMarcoModelAssetPath(context: Context): String {
-    return getActiveMarcoLanguage(context).assetFolder
-}
-
-fun isAssetFolderPresent(context: Context, folderName: String): Boolean {
-    return try {
-        val list = context.assets.list(folderName)
-        list != null && list.isNotEmpty()
-    } catch (_: Exception) {
-        false
-    }
 }
 
 fun handleLanguageSwitchCommand(context: Context, rawText: String): String? {
@@ -483,14 +468,11 @@ fun handleLanguageSwitchCommand(context: Context, rawText: String): String? {
         else -> null
     } ?: return null
 
-    if (!isAssetFolderPresent(context, targetLang.assetFolder)) {
-        return "सर, अभी ${targetLang.labelHindi} (${targetLang.assetFolder}) की फाइल मौजूद नहीं है।"
-    }
-
     setActiveMarcoLanguage(context, targetLang)
+
     return when (targetLang) {
-        MarcoLanguage.HINDI -> "जी सर, अब मैं हिंदी में बात करूँगा।"
+        MarcoLanguage.HINDI -> "जी सर, अब मैं हिंदी में बोलूँगा।"
         MarcoLanguage.ENGLISH -> "Yes sir, I will speak in English now."
-        MarcoLanguage.URDU -> "جی سر، اب میں اردو میں بات کروں گا۔"
+        MarcoLanguage.URDU -> "جی سر، اب میں اردو میں بولوں گا۔"
     }
 }
