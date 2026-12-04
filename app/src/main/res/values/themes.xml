@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Marco" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/marco_yellow_primary</item>
+        <item name="colorPrimaryDark">@color/marco_yellow_dark</item>
+        <item name="android:windowBackground">@color/marco_yellow_bg</item>
+    </style>
+</resources>
