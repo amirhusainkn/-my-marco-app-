@@ -1,502 +1,504 @@
 package com.marco.app
 
 import android.content.Context
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import android.content.Intent
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.zip.ZipInputStream
+import org.json.JSONObject
 
-private const val MARCO_PREFS_NAME = "marco_memory_prefs"
-private const val QA_SET_KEY = "marco_saved_qa_entries"
-private const val LEARNED_DATE_PREFIX = "marco_learned_date_"
+class MarcoListener(
+    private val context: Context,
+    private val onStatus: (String) -> Unit,
+    private val onResult: (String) -> Unit
+) {
 
-private var pendingConfirmQuestion: String? = null
-private var pendingConfirmAnswer: String? = null
-private var awaitingSaveConfirmation: Boolean = false
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-private var pendingDeleteQuestion: String? = null
-private var pendingDeleteAnswer: String? = null
-private var awaitingDeleteConfirmation: Boolean = false
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListeningActive = false
+    private var isPaused = false
+    private var isDestroyed = false
+    private var errorRetryCount = 0
+    private var lastDispatchedText: String = ""
+    private var lastDispatchedAt: Long = 0L
 
-private var lastSavedPair: Pair<String, String>? = null
-private var lastPresentedQaPair: Pair<String, String>? = null
+    private var savedNotificationVol: Int? = null
+    private var savedSystemVol: Int? = null
+    private var beepSuppressed = false
 
-private val cancelSavePhrases = listOf(
-    "नहीं मार्को", "नहीं सेव करना", "यह नहीं सेव करना", "इसे नहीं सेव करना",
-    "ऐसा न करो", "ऐसा मत करो", "मत करो इसे सेव", "इसे सेव मत करो",
-    "सेव मत करो", "मत करो", "इसकी जरूरत नहीं", "इसकी ज़रूरत नहीं",
-    "हमारी जरूरत नहीं", "हमारी ज़रूरत नहीं", "रहने दो", "कैंसिल", "रद्द करो",
-    "nahi marco", "nahi save karna", "yeh nahi save karna", "ise nahi save karna",
-    "aisa na karo", "aisa mat karo", "mat karo ise save", "save mat karo",
-    "mat karo", "iski zaroorat nahi", "hamari zaroorat nahi", "rehne do", "cancel"
-)
+    private var voskModel: Any? = null
+    private var voskService: Any? = null
+    private var voskAvailable = false
 
-private val confirmSavePhrases = listOf(
-    "हाँ", "हां", "यस", "yes", "ओके", "ok", "okay",
-    "ठीक है", "ठीक है कर दो", "सेव कर दो", "कर दो", "बिल्कुल", "जी सर",
-    "haan", "kar do", "save kar do", "theek hai kar do", "bilkul", "ji sir"
-)
-
-private val askToneKeywords = listOf(
-    "बताओ", "बताना", "बताइए", "बताओ जरा", "बताओ ज़रा", "बताना जरा", "बताना ज़रा",
-    "क्या है", "क्या हैं", "कौन है", "कौन हैं", "कौन सा", "कौन सी",
-    "किस तरह का", "किस तरह की", "क्या नंबर",
-    "कितना है", "कितनी है", "कितने हैं", "कितने बजे",
-    "कहाँ है", "कहाँ हैं", "कब है", "कैसे है", "दिखाओ", "दिखाना",
-    "कृपया बताइए", "जानकारी दीजिए", "क्या रिकॉर्ड",
-    "tell me", "what is", "what's", "who is", "how much", "how many",
-    "where is", "show me", "details please", "kya hai", "batao na", "zara batana"
-)
-
-private val learnedWhenPhrases = listOf(
-    "यह कब सीखा", "ये कब सीखा", "कब सीखा", "कब सीखा था", "कब सीखा है",
-    "कब बताया था", "कब सेव किया", "कब याद किया", "किस तारीख को सीखा",
-    "kab seekha", "kab sikhaya", "kab bataya tha", "kab save kiya"
-)
-
-private val timeQueryPhrases = listOf(
-    "टाइम", "समय", "time", "kya time hua", "kitne baje", "कितने बजे",
-    "टाइम बताओ", "समय बताओ", "what time is it", "current time"
-)
-
-private fun marcoPrefs(context: Context) =
-    context.applicationContext.getSharedPreferences(MARCO_PREFS_NAME, Context.MODE_PRIVATE)
-
-private fun normalizeMarcoText(input: String): String {
-    return input
-        .lowercase(Locale.ROOT)
-        .replace(Regex("[?？।!.,:;\"'\\-()\\[\\]{}]+"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-}
-
-private fun currentDateLabel(): String {
-    val sdf = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN"))
-    return sdf.format(Date())
-}
-
-private fun isTimeQuery(rawText: String): Boolean {
-    val norm = normalizeMarcoText(rawText)
-    if (norm.isBlank()) return false
-    return timeQueryPhrases.any { phrase ->
-        val pNorm = normalizeMarcoText(phrase)
-        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+    init {
+        initVoskIfAvailable()
+        initSystemRecognizer()
+        postStatus(if (voskAvailable) "Ready (Offline + Online)" else "Ready")
     }
-}
 
-private fun answerTimeQuery(): String {
-    val formatter = SimpleDateFormat("hh:mm a", Locale.getDefault())
-    val currentTime = formatter.format(Date())
-    return "सर, टाइम देखा जा रहा है। अभी $currentTime हो रहा है।"
-}
-
-private fun saveLearnedDateForQuestion(context: Context, question: String) {
-    val normQ = normalizeMarcoText(question)
-    if (normQ.isBlank()) return
-    val prefs = marcoPrefs(context)
-    val key = LEARNED_DATE_PREFIX + normQ.hashCode()
-    if (!prefs.contains(key)) {
-        prefs.edit().putString(key, currentDateLabel()).apply()
-    }
-}
-
-private fun getLearnedDateForQuestion(context: Context, question: String): String? {
-    val normQ = normalizeMarcoText(question)
-    if (normQ.isBlank()) return null
-    return marcoPrefs(context).getString(LEARNED_DATE_PREFIX + normQ.hashCode(), null)
-}
-
-private fun removeLearnedDateForQuestion(context: Context, question: String) {
-    val normQ = normalizeMarcoText(question)
-    if (normQ.isBlank()) return
-    marcoPrefs(context).edit().remove(LEARNED_DATE_PREFIX + normQ.hashCode()).apply()
-}
-
-private fun isDuplicateEntry(context: Context, question: String, answer: String): Boolean {
-    val qNorm = normalizeMarcoText(question)
-    val aNorm = normalizeMarcoText(answer)
-    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return false
-    return entries.any { entry ->
-        val sep = entry.indexOf("::")
-        if (sep <= 0) false
-        else {
-            val savedQ = normalizeMarcoText(entry.substring(0, sep))
-            val savedA = normalizeMarcoText(entry.substring(sep + 2))
-            savedQ == qNorm && savedA == aNorm
-        }
-    }
-}
-
-private fun trainQuestionAnswerInternal(context: Context, question: String, answer: String) {
-    val prefs = marcoPrefs(context)
-    val currentSet = (prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()).toMutableSet()
-    val qNorm = normalizeMarcoText(question)
-    currentSet.removeAll { entry ->
-        val sep = entry.indexOf("::")
-        sep > 0 && normalizeMarcoText(entry.substring(0, sep)) == qNorm
-    }
-    currentSet.add("${question.trim()}::${answer.trim()}")
-    prefs.edit().putStringSet(QA_SET_KEY, currentSet).apply()
-}
-
-private fun saveQaWithDate(context: Context, question: String, answer: String): Boolean {
-    val cleanQ = question.trim()
-    val cleanA = answer.trim()
-    if (cleanQ.isBlank() || cleanA.isBlank()) return false
-    if (isDuplicateEntry(context, cleanQ, cleanA)) return false
-
-    trainQuestionAnswerInternal(context, cleanQ, cleanA)
-    saveLearnedDateForQuestion(context, cleanQ)
-    lastSavedPair = cleanQ to cleanA
-    lastPresentedQaPair = cleanQ to cleanA
-    return true
-}
-
-private fun stripSpeakerPrefix(text: String): String {
-    return text.trim()
-        .replace(
-            Regex(
-                "^(?:dekho[,\\s]+|देखो[,\\s]+|bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|mark[,\\s]+|मार्को[,\\s]+|मार्क[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)+",
-                RegexOption.IGNORE_CASE
-            ),
-            ""
-        )
-        .replace(
-            Regex(
-                "(?:[,\\s]+)?(?:यह सेव करो|ये सेव करो|इसे सेव करो|सेव करो|सेव कर लो|यह याद रखो|याद रखो|yeh save karo|ye save karo|ise save karo|save karo|yaad rakho)$",
-                RegexOption.IGNORE_CASE
-            ),
-            ""
-        )
-        .trim()
-}
-
-private fun isAskOrQueryTone(rawText: String): Boolean {
-    val norm = normalizeMarcoText(rawText)
-    if (norm.endsWith("?") || norm.endsWith("？")) return true
-    return askToneKeywords.any { kw ->
-        val kwNorm = normalizeMarcoText(kw)
-        kwNorm.isNotEmpty() && (norm == kwNorm || norm.startsWith("$kwNorm ") || norm.endsWith(" $kwNorm") || " $kwNorm " in " $norm ")
-    }
-}
-
-private fun isLearnedWhenQuery(rawText: String): Boolean {
-    val norm = normalizeMarcoText(rawText)
-    return learnedWhenPhrases.any { phrase ->
-        val pNorm = normalizeMarcoText(phrase)
-        pNorm.isNotEmpty() && (pNorm in norm || norm in pNorm)
-    }
-}
-
-private fun extractSubjectFromQuery(rawText: String): String {
-    val cleaned = stripSpeakerPrefix(rawText)
-        .replace(Regex("[?？।!]+$"), "")
-        .trim()
-    val withoutQuestionWords = cleaned
-        .replace(
-            Regex(
-                "^(?:मुझे बताओ कि|मुझे बताओ|बताओ कि|बताओ जरा|बताओ ज़रा|बताओ|बताना जरा|बताना ज़रा|बताना|बताइए|क्या है|क्या हैं|कौन है|कौन हैं|कौन सा|कौन सी|किस तरह का|किस तरह की|कितना है|कितनी है|कितने हैं|कहाँ है|कहाँ हैं|कब है|कैसे है|दिखाओ|दिखाना|tell me|what is|what's|who is|where is|how much|how many|show me)\\s+",
-                RegexOption.IGNORE_CASE
-            ),
-            ""
-        )
-        .replace(
-            Regex(
-                "\\s+(?:क्या है|क्या हैं|कौन है|कौन हैं|कौन सा|कौन सी|किस तरह का|किस तरह की|कितना है|कितनी है|कितने हैं|कहाँ है|कहाँ हैं|बताओ|बताना|बताइए|क्या हुआ है)$",
-                RegexOption.IGNORE_CASE
-            ),
-            ""
-        )
-        .trim()
-    return if (withoutQuestionWords.isNotEmpty()) withoutQuestionWords else cleaned
-}
-
-private fun buildQaFromStatement(rawText: String): Pair<String, String>? {
-    val cleaned = stripSpeakerPrefix(rawText)
-    if (cleaned.isEmpty() || isAskOrQueryTone(cleaned)) return null
-
-    val meraNaamMatch = Regex("^(?:मेरा नाम|mera naam)\\s+(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
-        .find(cleaned)
-    if (meraNaamMatch != null) {
-        val value = meraNaamMatch.groupValues[1].trim()
-        if (value.isNotEmpty()) {
-            return "मेरा नाम क्या है" to "सर आपका नाम $value है"
+    private fun postStatus(status: String) {
+        if (!isDestroyed) {
+            mainHandler.post { onStatus(status) }
         }
     }
 
-    val kisiKaNaamMatch = Regex("^(.+?)\\s+(?:का नाम|ka naam)\\s+(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
-        .find(cleaned)
-    if (kisiKaNaamMatch != null) {
-        val owner = kisiKaNaamMatch.groupValues[1].trim()
-        val valName = kisiKaNaamMatch.groupValues[2].trim()
-        if (owner.isNotEmpty() && valName.isNotEmpty()) {
-            val fixedOwner = owner.replace(Regex("^मेरे\\b"), "आपके").replace(Regex("^मेरा\\b"), "आपका")
-            return "$owner का नाम क्या है" to "सर $fixedOwner का नाम $valName है"
+    private fun postResult(text: String) {
+        if (isDestroyed) return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        if (clean.equals(lastDispatchedText, ignoreCase = true) && (now - lastDispatchedAt) < 1800L) {
+            return
         }
+        lastDispatchedText = clean
+        lastDispatchedAt = now
+
+        mainHandler.post { onResult(clean) }
     }
 
-    val statementMatch = Regex("^(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
-        .find(cleaned)
-    if (statementMatch != null) {
-        val subject = statementMatch.groupValues[1].trim()
-        if (subject.isNotEmpty() && !subject.contains("क्या") && !subject.contains("kya")) {
-            return "$subject क्या है" to "सर $subject है"
-        }
-    }
-
-    return null
-}
-
-private fun applyCorrectionIfAny(rawInput: String): Pair<String, String>? {
-    val trimmed = stripSpeakerPrefix(rawInput)
-    val correctionMarkers = listOf(
-        "यह मेरा नाम नहीं है", "ये मेरा नाम नहीं है", "मेरा नाम नहीं है",
-        "बल्कि", "बदले में", "सही करो", "यह मेरे अब्बू का नाम", "मेरे अब्बू का नाम"
-    )
-    val hasMarker = correctionMarkers.any { normalizeMarcoText(it) in normalizeMarcoText(trimmed) }
-    if (!hasMarker) return null
-
-    val abbuMatch = Regex("(?:मेरे अब्बू का नाम|अब्बू का नाम)\\s+(.+?)(?:\\s+(?:है|तो अब सेव कर लो|सेव कर लो))?$", RegexOption.IGNORE_CASE)
-        .find(trimmed)
-    if (abbuMatch != null) {
-        val abbuName = abbuMatch.groupValues[1].trim()
-        if (abbuName.isNotEmpty()) {
-            return "मेरे अब्बू का नाम क्या है" to "सर आपके अब्बू का नाम $abbuName है"
-        }
-    }
-
-    return buildQaFromStatement(trimmed)
-}
-
-private fun requestSaveConfirmation(question: String, answer: String): String {
-    pendingConfirmQuestion = question
-    pendingConfirmAnswer = answer
-    awaitingSaveConfirmation = true
-    return "सर, मैं यह सेव कर रहा हूँ: '$answer' — क्या सर मैं कर दूँ?"
-}
-
-private fun clearPendingSaveConfirmation() {
-    pendingConfirmQuestion = null
-    pendingConfirmAnswer = null
-    awaitingSaveConfirmation = false
-}
-
-private fun handlePendingSaveConfirmation(context: Context, rawInput: String): String? {
-    if (!awaitingSaveConfirmation) return null
-    val norm = normalizeMarcoText(rawInput)
-
-    val correctedPair = applyCorrectionIfAny(rawInput)
-    if (correctedPair != null) {
-        return requestSaveConfirmation(correctedPair.first, correctedPair.second)
-    }
-
-    val isCancel = cancelSavePhrases.any { phrase ->
-        val pNorm = normalizeMarcoText(phrase)
-        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
-    }
-    if (isCancel) {
-        clearPendingSaveConfirmation()
-        return "ठीक है सर, फिर मैं इसे सेव नहीं करता हूँ।"
-    }
-
-    val isConfirm = confirmSavePhrases.any { phrase ->
-        val pNorm = normalizeMarcoText(phrase)
-        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
-    }
-    if (isConfirm) {
-        val q = pendingConfirmQuestion
-        val a = pendingConfirmAnswer
-        clearPendingSaveConfirmation()
-        if (!q.isNullOrBlank() && !a.isNullOrBlank()) {
-            val saved = saveQaWithDate(context, q, a)
-            return if (saved) {
-                "जी सर, सेव कर लिया है: '$a'।"
+    private fun isOnlineAvailable(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val network = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(network) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             } else {
-                "सर, यह जानकारी पहले से मेमोरी में मौजूद है, इसलिए दोबारा सेव नहीं की है।"
+                @Suppress("DEPRECATION")
+                val info = cm.activeNetworkInfo
+                @Suppress("DEPRECATION")
+                info != null && info.isConnected
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun muteBeepForListening() {
+        if (beepSuppressed) return
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                savedNotificationVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+                savedSystemVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+            } else {
+                @Suppress("DEPRECATION")
+                am.setStreamMute(AudioManager.STREAM_NOTIFICATION, true)
+                @Suppress("DEPRECATION")
+                am.setStreamMute(AudioManager.STREAM_SYSTEM, true)
+            }
+            beepSuppressed = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restoreBeepAfterListening() {
+        if (!beepSuppressed) return
+        val am = audioManager
+        try {
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    savedNotificationVol?.let { vol ->
+                        am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, vol, 0)
+                    }
+                    savedSystemVol?.let { vol ->
+                        am.setStreamVolume(AudioManager.STREAM_SYSTEM, vol, 0)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.setStreamMute(AudioManager.STREAM_NOTIFICATION, false)
+                    @Suppress("DEPRECATION")
+                    am.setStreamMute(AudioManager.STREAM_SYSTEM, false)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            savedNotificationVol = null
+            savedSystemVol = null
+            beepSuppressed = false
+        }
+    }
+
+    private fun findModelEntryInAssets(basePath: String): String? {
+        return try {
+            val entries = appContext.assets.list(basePath) ?: return null
+            for (entry in entries) {
+                val fullPath = if (basePath.isEmpty()) entry else "$basePath/$entry"
+                if (isValidModelFolder(fullPath) || entry.endsWith(".zip", ignoreCase = true)) {
+                    return fullPath
+                }
+                val nested = findModelEntryInAssets(fullPath)
+                if (nested != null) return nested
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveModelAssetEntry(): String? {
+        val preferredFolder = try {
+            getMarcoModelAssetPath(appContext)
+        } catch (_: Exception) {
+            "model-hi"
+        }
+
+        val candidates = listOf(
+            preferredFolder,
+            "vosk_models/$preferredFolder",
+            "vosk_models",
+            ""
+        )
+
+        for (candidate in candidates) {
+            if (candidate.isNotEmpty() && isValidModelFolder(candidate)) {
+                return candidate
+            }
+            val found = findModelEntryInAssets(candidate)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun copyAssetDirRecursively(assetPath: String, targetDir: File) {
+        val children = appContext.assets.list(assetPath)
+        if (children == null || children.isEmpty()) {
+            val parent = targetDir.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            appContext.assets.open(assetPath).use { input ->
+                FileOutputStream(targetDir).use { output ->
+                    input.copyTo(output)
+                }
+            }
+        } else {
+            if (!targetDir.exists()) targetDir.mkdirs()
+            for (child in children) {
+                copyAssetDirRecursively("$assetPath/$child", File(targetDir, child))
             }
         }
-        return "जी सर, सेव कर दिया गया है।"
     }
 
-    return "सर, बताइए—क्या मैं इसे सेव कर दूँ, या रहने दूँ?"
-}
-
-private fun findTrainedAnswerDirect(context: Context, query: String): String? {
-    val qNorm = normalizeMarcoText(extractSubjectFromQuery(query))
-    val rawNorm = normalizeMarcoText(query)
-    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return null
-
-    for (entry in entries) {
-        val sep = entry.indexOf("::")
-        if (sep <= 0) continue
-        val originalQ = entry.substring(0, sep).trim()
-        val savedQ = normalizeMarcoText(originalQ)
-        val savedA = entry.substring(sep + 2).trim()
-
-        val matched = (qNorm.isNotEmpty() && (savedQ == qNorm || qNorm in savedQ || savedQ in qNorm)) ||
-            (rawNorm.isNotEmpty() && (savedQ == rawNorm || savedQ in rawNorm))
-
-        if (matched) {
-            lastPresentedQaPair = originalQ to savedA
-            return savedA
-        }
-    }
-    return null
-}
-
-private fun formatUnknownSubjectMessage(rawQuery: String): String {
-    val cleaned = stripSpeakerPrefix(rawQuery)
-        .replace(Regex("[?？।!]+$"), "")
-        .trim()
-    val normCleaned = normalizeMarcoText(cleaned)
-
-    val namazMatch = Regex(
-        "(?:फज्र|फ़ज्र|जुहर|ज़ुहर|जोहर|असर|मगरिब|मग़रिब|इशा|जुमा|जुम्मा)\\s*(?:की|का|के)?\\s*(?:नमाज|नमाज़)",
-        RegexOption.IGNORE_CASE
-    ).find(cleaned)
-    if (namazMatch != null) {
-        val namazLabel = namazMatch.value.trim()
-        return "सर, मुझे $namazLabel के बारे में नहीं पता।"
-    }
-
-    val subject = extractSubjectFromQuery(rawQuery)
-        .replace(Regex("^(?:का|की|के)\\s+"), "")
-        .trim()
-
-    return when {
-        subject.isNotEmpty() && ("नंबर" in normCleaned || "number" in normCleaned) ->
-            "सर, मुझे $subject के बारे में नहीं पता।"
-        subject.isNotEmpty() ->
-            "सर, मुझे $subject के बारे में नहीं पता।"
-        else ->
-            "सर, यह बात मुझे नहीं पता।"
-    }
-}
-
-private fun answerLearnedWhenQuery(context: Context, rawText: String): String {
-    val subject = extractSubjectFromQuery(rawText)
-    val candidateQ = if (subject.isNotEmpty() && !subject.contains("कब") && !subject.contains("सीखा")) {
-        if (subject.endsWith("क्या है")) subject else "$subject क्या है"
-    } else {
-        lastPresentedQaPair?.first ?: lastSavedPair?.first
-    }
-
-    if (!candidateQ.isNullOrBlank()) {
-        val dateStr = getLearnedDateForQuestion(context, candidateQ)
-        if (!dateStr.isNullOrBlank()) {
-            return "सर, आपने यह मुझे $dateStr को बताया था और मैं $dateStr को सीखा।"
-        }
-    }
-
-    val fallbackDate = lastPresentedQaPair?.first?.let { getLearnedDateForQuestion(context, it) }
-        ?: lastSavedPair?.first?.let { getLearnedDateForQuestion(context, it) }
-    if (!fallbackDate.isNullOrBlank()) {
-        return "सर, आपने यह मुझे $fallbackDate को बताया था और मैं $fallbackDate को सीखा।"
-    }
-
-    return "सर, अभी इसके सीखे जाने की तारीख़ का रिकॉर्ड मौजूद नहीं है।"
-}
-
-private fun prepareGeneralDeletePrompt(): String {
-    val pairToDelete = lastPresentedQaPair ?: lastSavedPair
-    if (pairToDelete != null) {
-        pendingDeleteQuestion = pairToDelete.first
-        pendingDeleteAnswer = pairToDelete.second
-        awaitingDeleteConfirmation = true
-        return "जी सर, क्या मैं '${pairToDelete.first}' वाला रिकॉर्ड मेमोरी से डिलीट कर दूँ?"
-    }
-    return "जी सर, अभी डिलीट करने के लिए कोई सेव किया हुआ रिकॉर्ड नहीं मिल रहा है।"
-}
-
-private fun deleteConfirmedCandidate(context: Context): Boolean {
-    val targetQ = pendingDeleteQuestion
-    clearDeleteConfirmationState()
-    if (targetQ.isNullOrBlank()) return false
-
-    val targetNorm = normalizeMarcoText(targetQ)
-    val prefs = marcoPrefs(context)
-    val existingEntries = prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()
-    val updatedEntries = existingEntries.filterNot { entry ->
-        val sep = entry.indexOf("::")
-        if (sep <= 0) false
-        else normalizeMarcoText(entry.substring(0, sep).trim()) == targetNorm
-    }.toSet()
-
-    val removedFromPrefs = updatedEntries.size < existingEntries.size
-    if (removedFromPrefs) {
-        prefs.edit().putStringSet(QA_SET_KEY, updatedEntries).apply()
-        removeLearnedDateForQuestion(context, targetQ)
-        if (lastSavedPair != null && normalizeMarcoText(lastSavedPair!!.first) == targetNorm) {
-            lastSavedPair = null
-        }
-        if (lastPresentedQaPair != null && normalizeMarcoText(lastPresentedQaPair!!.first) == targetNorm) {
-            lastPresentedQaPair = null
-        }
-    }
-    return removedFromPrefs
-}
-
-private fun clearDeleteConfirmationState() {
-    awaitingDeleteConfirmation = false
-    pendingDeleteQuestion = null
-    pendingDeleteAnswer = null
-}
-
-fun handleMarcoFeaturesInput(context: Context, rawInput: String): String {
-    val trimmed = rawInput.trim()
-    if (trimmed.isEmpty()) return "सर, कृपया कुछ बोलें या लिखें।"
-
-    if (awaitingSaveConfirmation) {
-        val confirmResult = handlePendingSaveConfirmation(context, trimmed)
-        if (confirmResult != null) return confirmResult
-    }
-
-    if (awaitingDeleteConfirmation) {
-        val norm = normalizeMarcoText(trimmed)
-        val isCancel = cancelSavePhrases.any { phrase ->
-            val pNorm = normalizeMarcoText(phrase)
-            pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
-        }
-        if (isCancel) {
-            clearDeleteConfirmationState()
-            return "ठीक है सर, रिकॉर्ड डिलीट नहीं किया गया है।"
-        }
-        val isConfirm = confirmSavePhrases.any { phrase ->
-            val pNorm = normalizeMarcoText(phrase)
-            pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
-        }
-        if (isConfirm) {
-            val deleted = deleteConfirmedCandidate(context)
-            return if (deleted) {
-                "जी सर, रिकॉर्ड मेमोरी से डिलीट कर दिया गया है।"
-            } else {
-                "सर, डिलीट करने के लिए कोई रिकॉर्ड नहीं मिला।"
+    private fun unzipArchive(zipStream: InputStream, destDir: File) {
+        if (!destDir.exists()) destDir.mkdirs()
+        val canonicalDest = destDir.canonicalPath
+        ZipInputStream(zipStream).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val outFile = File(destDir, entry.name)
+                if (!outFile.canonicalPath.startsWith(canonicalDest + File.separator)) {
+                    entry = zis.nextEntry
+                    continue
+                }
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    FileOutputStream(outFile).use { fos ->
+                        zis.copyTo(fos)
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
             }
         }
-        return "सर, बताइए—क्या मैं यह रिकॉर्ड डिलीट कर दूँ, या रहने दूँ?"
     }
 
-    val norm = normalizeMarcoText(trimmed)
-    if ("डिलीट" in norm || "delete" in norm || "हटाओ" in norm || "मिटाओ" in norm) {
-        return prepareGeneralDeletePrompt()
+    private fun isValidModelFolder(path: String): Boolean {
+        return try {
+            val files = appContext.assets.list(path) ?: return false
+            files.any { it == "am" || it == "conf" || it == "graph" || it == "ivector" }
+        } catch (_: Exception) {
+            false
+        }
     }
 
-    if (isTimeQuery(trimmed)) {
-        return answerTimeQuery()
+    private fun prepareLocalModelPath(): String? {
+        val assetEntry = resolveModelAssetEntry() ?: return null
+        val safeName = assetEntry.replace("/", "_").replace("\\", "_")
+        val modelsRoot = File(appContext.filesDir, "vosk_model_dir")
+        if (!modelsRoot.exists()) modelsRoot.mkdirs()
+
+        return try {
+            if (assetEntry.endsWith(".zip", ignoreCase = true)) {
+                val targetFolder = File(modelsRoot, "extracted_$safeName")
+                if (!targetFolder.exists() || targetFolder.listFiles().isNullOrEmpty()) {
+                    appContext.assets.open(assetEntry).use { zipInput ->
+                        unzipArchive(zipInput, targetFolder)
+                    }
+                }
+                targetFolder.absolutePath
+            } else {
+                val targetFolder = File(modelsRoot, safeName)
+                if (!targetFolder.exists() || targetFolder.listFiles().isNullOrEmpty()) {
+                    copyAssetDirRecursively(assetEntry, targetFolder)
+                }
+                targetFolder.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    if (isLearnedWhenQuery(trimmed)) {
-        return answerLearnedWhenQuery(context, trimmed)
+    private fun initVoskIfAvailable() {
+        try {
+            val modelPath = prepareLocalModelPath() ?: return
+            val modelClass = Class.forName("org.vosk.Model")
+            val ctor = modelClass.getConstructor(String::class.java)
+            voskModel = ctor.newInstance(modelPath)
+            voskAvailable = voskModel != null
+        } catch (_: Throwable) {
+            voskModel = null
+            voskAvailable = false
+        }
     }
 
-    val trainedAnswer = findTrainedAnswerDirect(context, trimmed)
-    if (trainedAnswer != null) {
-        return trainedAnswer
+    private fun initSystemRecognizer() {
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) return
+        speechRecognizer?.destroy()
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    errorRetryCount = 0
+                    postStatus("Listening to you...")
+                }
+
+                override fun onBeginningOfSpeech() {
+                    postStatus("Hearing you...")
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {}
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    postStatus("Thinking...")
+                }
+
+                override fun onError(error: Int) {
+                    isListeningActive = false
+                    restoreBeepAfterListening()
+                    if (isPaused || isDestroyed) {
+                        postStatus("Paused")
+                        return
+                    }
+                    scheduleRetryAfterError()
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isListeningActive = false
+                    restoreBeepAfterListening()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val bestMatch = matches?.firstOrNull()?.trim().orEmpty()
+                    if (bestMatch.isNotEmpty() && !isPaused && !isDestroyed) {
+                        errorRetryCount = 0
+                        postStatus("Thinking...")
+                        postResult(bestMatch)
+                    } else if (!isPaused && !isDestroyed) {
+                        scheduleRetryAfterError()
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partial = matches?.firstOrNull()?.trim().orEmpty()
+                    if (partial.isNotEmpty()) {
+                        postStatus("Hearing you...")
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
     }
 
-    val builtQa = buildQaFromStatement(trimmed)
-    if (builtQa != null) {
-        return requestSaveConfirmation(builtQa.first, builtQa.second)
+    private fun scheduleRetryAfterError() {
+        if (isPaused || isDestroyed) return
+        errorRetryCount = (errorRetryCount + 1).coerceAtMost(5)
+        val delayMs = (1200L * errorRetryCount).coerceIn(1200L, 4500L)
+        postStatus(if (voskAvailable) "Listening (Offline)..." else "Listening to you...")
+        mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
+        mainHandler.postDelayed({
+            if (!isPaused && !isDestroyed && !isListeningActive) {
+                startListening()
+            }
+        }, RETRY_TOKEN, delayMs)
     }
 
-    return formatUnknownSubjectMessage(trimmed)
+    private fun startSystemListening(): Boolean {
+        if (speechRecognizer == null) {
+            initSystemRecognizer()
+        }
+        val recognizer = speechRecognizer ?: return false
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+
+        return try {
+            muteBeepForListening()
+            recognizer.cancel()
+            isListeningActive = true
+            postStatus(if (isOnlineAvailable()) "Listening (Online)..." else "Listening to you...")
+            recognizer.startListening(intent)
+            true
+        } catch (_: Exception) {
+            isListeningActive = false
+            restoreBeepAfterListening()
+            false
+        }
+    }
+
+    private fun startVoskListening(): Boolean {
+        if (!voskAvailable || voskModel == null) return false
+        return try {
+            stopVoskService()
+            val recClass = Class.forName("org.vosk.Recognizer")
+            val recCtor = recClass.getConstructor(voskModel!!.javaClass, Float::class.javaPrimitiveType)
+            val recognizer = recCtor.newInstance(voskModel, 16000.0f)
+
+            val serviceClass = Class.forName("org.vosk.android.SpeechService")
+            val listenerInterface = Class.forName("org.vosk.android.RecognitionListener")
+
+            val proxyListener = java.lang.reflect.Proxy.newProxyInstance(
+                listenerInterface.classLoader,
+                arrayOf(listenerInterface)
+            ) { _, method, args ->
+                when (method.name) {
+                    "onPartialResult" -> {
+                        val text = extractVoskText(args?.firstOrNull() as? String, "partial")
+                        if (text.isNotEmpty() && !isPaused && !isDestroyed) {
+                            postStatus("Hearing you (Offline)...")
+                        }
+                    }
+                    "onResult", "onFinalResult" -> {
+                        val text = extractVoskText(args?.firstOrNull() as? String, "text")
+                        if (text.isNotEmpty() && !isPaused && !isDestroyed) {
+                            isListeningActive = false
+                            stopVoskService()
+                            errorRetryCount = 0
+                            postStatus("Thinking...")
+                            postResult(text)
+                        }
+                    }
+                    "onError" -> {
+                        isListeningActive = false
+                        stopVoskService()
+                        if (!isPaused && !isDestroyed) {
+                            scheduleRetryAfterError()
+                        }
+                    }
+                }
+                null
+            }
+
+            val svcCtor = serviceClass.getConstructor(recClass, Float::class.javaPrimitiveType)
+            val service = svcCtor.newInstance(recognizer, 16000.0f)
+            val startMethod = serviceClass.getMethod("startListening", listenerInterface)
+            startMethod.invoke(service, proxyListener)
+            voskService = service
+            isListeningActive = true
+            postStatus("Listening (Offline)...")
+            true
+        } catch (_: Throwable) {
+            voskService = null
+            isListeningActive = false
+            false
+        }
+    }
+
+    private fun extractVoskText(rawJson: String?, fieldName: String): String {
+        if (rawJson.isNullOrBlank()) return ""
+        return try {
+            val obj = JSONObject(rawJson)
+            obj.optString(fieldName, "").trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun stopVoskService() {
+        try {
+            voskService?.let { svc ->
+                svc.javaClass.getMethod("stop").invoke(svc)
+                svc.javaClass.getMethod("shutdown").invoke(svc)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            voskService = null
+        }
+    }
+
+    fun startListening() {
+        if (isDestroyed) return
+        isPaused = false
+        mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
+
+        if (isOnlineAvailable()) {
+            if (startSystemListening()) return
+            if (startVoskListening()) return
+        } else {
+            if (startVoskListening()) return
+            if (startSystemListening()) return
+        }
+
+        postStatus(if (!voskAvailable) "Offline model not found" else "Ready")
+        scheduleRetryAfterError()
+    }
+
+    fun pauseListening() {
+        isPaused = true
+        isListeningActive = false
+        mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
+        stopVoskService()
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        } finally {
+            restoreBeepAfterListening()
+        }
+        postStatus("Paused")
+    }
+
+    fun destroy() {
+        isDestroyed = true
+        isListeningActive = false
+        mainHandler.removeCallbacksAndMessages(null)
+        stopVoskService()
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        } finally {
+            speechRecognizer = null
+            restoreBeepAfterListening()
+        }
+    }
+
+    companion object {
+        private const val RETRY_TOKEN = "marco_listener_retry_token"
+    }
 }
