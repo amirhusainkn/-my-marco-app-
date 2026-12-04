@@ -47,7 +47,7 @@ class MarcoListener(
     init {
         initVoskIfAvailable()
         initSystemRecognizer()
-        postStatus("Ready")
+        postStatus(if (voskAvailable) "Ready (Offline EN-US)" else "Ready")
     }
 
     private fun postStatus(status: String) {
@@ -138,9 +138,12 @@ class MarcoListener(
         }
     }
 
-    private fun findModelEntryInAssets(basePath: String = "vosk_models"): String? {
+    private fun findModelEntryInAssets(basePath: String): String? {
         return try {
             val entries = appContext.assets.list(basePath) ?: return null
+            if (isValidModelFolder(basePath)) {
+                return basePath
+            }
             for (entry in entries) {
                 val fullPath = if (basePath.isEmpty()) entry else "$basePath/$entry"
                 if (isValidModelFolder(fullPath) || entry.endsWith(".zip", ignoreCase = true)) {
@@ -153,6 +156,22 @@ class MarcoListener(
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun resolveModelAssetEntry(): String? {
+        val candidates = listOf(
+            "model-en-us",
+            "vosk_models/model-en-us"
+        )
+
+        for (candidate in candidates) {
+            if (isValidModelFolder(candidate)) {
+                return candidate
+            }
+            val found = findModelEntryInAssets(candidate)
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun copyAssetDirRecursively(assetPath: String, targetDir: File) {
@@ -209,26 +228,40 @@ class MarcoListener(
         }
     }
 
+    private fun locateModelRootDir(extractedOrCopiedDir: File): File {
+        val directMarkers = listOf("am", "conf", "graph", "ivector")
+        val hasDirectMarkers = extractedOrCopiedDir.listFiles()?.any { it.name in directMarkers } == true
+        if (hasDirectMarkers) return extractedOrCopiedDir
+
+        val subDirs = extractedOrCopiedDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        for (sub in subDirs) {
+            val hasSubMarkers = sub.listFiles()?.any { it.name in directMarkers } == true
+            if (hasSubMarkers) return sub
+        }
+        return extractedOrCopiedDir
+    }
+
     private fun prepareLocalModelPath(): String? {
-        val assetEntry = findModelEntryInAssets() ?: return null
+        val assetEntry = resolveModelAssetEntry() ?: return null
+        val safeName = assetEntry.replace("/", "_").replace("\\", "_")
         val modelsRoot = File(appContext.filesDir, "vosk_model_dir")
         if (!modelsRoot.exists()) modelsRoot.mkdirs()
 
         return try {
             if (assetEntry.endsWith(".zip", ignoreCase = true)) {
-                val targetFolder = File(modelsRoot, "extracted_model")
+                val targetFolder = File(modelsRoot, "extracted_$safeName")
                 if (!targetFolder.exists() || targetFolder.listFiles().isNullOrEmpty()) {
                     appContext.assets.open(assetEntry).use { zipInput ->
                         unzipArchive(zipInput, targetFolder)
                     }
                 }
-                targetFolder.absolutePath
+                locateModelRootDir(targetFolder).absolutePath
             } else {
-                val targetFolder = File(modelsRoot, File(assetEntry).name)
+                val targetFolder = File(modelsRoot, safeName)
                 if (!targetFolder.exists() || targetFolder.listFiles().isNullOrEmpty()) {
                     copyAssetDirRecursively(assetEntry, targetFolder)
                 }
-                targetFolder.absolutePath
+                locateModelRootDir(targetFolder).absolutePath
             }
         } catch (_: Exception) {
             null
@@ -311,7 +344,7 @@ class MarcoListener(
         if (isPaused || isDestroyed) return
         errorRetryCount = (errorRetryCount + 1).coerceAtMost(5)
         val delayMs = (1200L * errorRetryCount).coerceIn(1200L, 4500L)
-        postStatus("Listening to you...")
+        postStatus(if (voskAvailable) "Listening (Offline EN-US)..." else "Listening to you...")
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
         mainHandler.postDelayed({
             if (!isPaused && !isDestroyed && !isListeningActive) {
@@ -366,7 +399,7 @@ class MarcoListener(
                     "onPartialResult" -> {
                         val text = extractVoskText(args?.firstOrNull() as? String, "partial")
                         if (text.isNotEmpty() && !isPaused && !isDestroyed) {
-                            postStatus("Hearing you (Offline)...")
+                            postStatus("Hearing you (Offline EN-US)...")
                         }
                     }
                     "onResult", "onFinalResult" -> {
@@ -396,7 +429,7 @@ class MarcoListener(
             startMethod.invoke(service, proxyListener)
             voskService = service
             isListeningActive = true
-            postStatus("Listening (Offline)...")
+            postStatus("Listening (Offline EN-US)...")
             true
         } catch (_: Throwable) {
             voskService = null
@@ -432,15 +465,15 @@ class MarcoListener(
         isPaused = false
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
 
-        if (isOnlineAvailable()) {
-            if (startSystemListening()) return
+        if (!isOnlineAvailable()) {
             if (startVoskListening()) return
+            if (startSystemListening()) return
         } else {
-            if (startVoskListening()) return
             if (startSystemListening()) return
+            if (startVoskListening()) return
         }
 
-        postStatus("Ready")
+        postStatus(if (!voskAvailable) "Offline EN-US model not found" else "Ready")
         scheduleRetryAfterError()
     }
 
