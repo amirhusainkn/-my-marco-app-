@@ -18,39 +18,65 @@ class MarcoSpeaker(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
     private var isReady = false
+    private var isShutdown = false
     private var pendingText: String? = null
-    private var utteranceCounter = 0
+    private var speechSessionCounter = 0
+    private var activeSessionId = 0
 
     init {
         tts = TextToSpeech(appContext) { status ->
+            if (isShutdown) return@TextToSpeech
+
             if (status == TextToSpeech.SUCCESS) {
                 isReady = true
-                applyBestLocaleForText("I am Marco sir, sabhi system active.")
+                applyBestLocaleForText("सर, टाइम देखा जा रहा है।")
                 tts?.setSpeechRate(0.95f)
                 tts?.setPitch(1.0f)
 
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        if (utteranceId?.startsWith("marco_speech_") == true) {
-                            mainHandler.post { onStartSpeaking?.invoke() }
+                        if (isShutdown || utteranceId == null) return
+                        val parsed = parseUtteranceId(utteranceId) ?: return
+                        if (parsed.sessionId == activeSessionId && parsed.isFirstChunk) {
+                            mainHandler.post {
+                                if (!isShutdown && parsed.sessionId == activeSessionId) {
+                                    onStartSpeaking?.invoke()
+                                }
+                            }
                         }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId?.startsWith("marco_speech_") == true) {
-                            mainHandler.post { onDoneSpeaking?.invoke() }
+                        if (isShutdown || utteranceId == null) return
+                        val parsed = parseUtteranceId(utteranceId) ?: return
+                        if (parsed.sessionId == activeSessionId && parsed.isLastChunk) {
+                            mainHandler.post {
+                                if (!isShutdown && parsed.sessionId == activeSessionId) {
+                                    onDoneSpeaking?.invoke()
+                                }
+                            }
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        if (utteranceId?.startsWith("marco_speech_") == true) {
-                            mainHandler.post { onDoneSpeaking?.invoke() }
+                        if (isShutdown || utteranceId == null) return
+                        val parsed = parseUtteranceId(utteranceId) ?: return
+                        if (parsed.sessionId == activeSessionId && parsed.isLastChunk) {
+                            mainHandler.post {
+                                if (!isShutdown && parsed.sessionId == activeSessionId) {
+                                    onDoneSpeaking?.invoke()
+                                }
+                            }
                         }
                     }
                 })
 
-                mainHandler.post { onReady?.invoke() }
+                mainHandler.post {
+                    if (!isShutdown) {
+                        onReady?.invoke()
+                    }
+                }
 
                 val queued = pendingText
                 pendingText = null
@@ -59,9 +85,31 @@ class MarcoSpeaker(
                 }
             } else {
                 isReady = false
-                mainHandler.post { onDoneSpeaking?.invoke() }
+                mainHandler.post {
+                    if (!isShutdown) {
+                        onDoneSpeaking?.invoke()
+                    }
+                }
             }
         }
+    }
+
+    private data class UtteranceInfo(
+        val sessionId: Int,
+        val isFirstChunk: Boolean,
+        val isLastChunk: Boolean
+    )
+
+    private fun parseUtteranceId(id: String): UtteranceInfo? {
+        val parts = id.split("_")
+        if (parts.size < 4 || parts[0] != "marco" || parts[1] != "speech") return null
+        val sessionId = parts[2].toIntOrNull() ?: return null
+        val flags = parts[3]
+        return UtteranceInfo(
+            sessionId = sessionId,
+            isFirstChunk = flags.contains("F"),
+            isLastChunk = flags.contains("L")
+        )
     }
 
     private fun isLanguageSupported(locale: Locale): Boolean {
@@ -98,13 +146,23 @@ class MarcoSpeaker(
         }
 
         val chosen = candidates.firstOrNull { isLanguageSupported(it) } ?: Locale.getDefault()
-        tts?.language = chosen
+        try {
+            tts?.language = chosen
+        } catch (_: Exception) {
+            tts?.language = Locale.getDefault()
+        }
     }
 
     fun speak(text: String) {
+        if (isShutdown) return
+
         val clean = text.trim()
         if (clean.isEmpty()) {
-            mainHandler.post { onDoneSpeaking?.invoke() }
+            mainHandler.post {
+                if (!isShutdown) {
+                    onDoneSpeaking?.invoke()
+                }
+            }
             return
         }
 
@@ -115,36 +173,68 @@ class MarcoSpeaker(
 
         val chunks = clean.split("...").map { it.trim() }.filter { it.isNotEmpty() }
         if (chunks.isEmpty()) {
-            mainHandler.post { onDoneSpeaking?.invoke() }
+            mainHandler.post {
+                if (!isShutdown) {
+                    onDoneSpeaking?.invoke()
+                }
+            }
             return
         }
 
-        tts?.stop()
+        val sessionId = ++speechSessionCounter
+        activeSessionId = sessionId
+
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
 
         chunks.forEachIndexed { index, chunk ->
             applyBestLocaleForText(chunk)
-            val utteranceId = "marco_speech_${++utteranceCounter}_$index"
-            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val isFirst = index == 0
+            val isLast = index == chunks.lastIndex
+            val flagTag = buildString {
+                if (isFirst) append("F")
+                if (isLast) append("L")
+                if (isEmpty()) append("M")
+            }
+            val utteranceId = "marco_speech_${sessionId}_${flagTag}_${index}"
+            val queueMode = if (isFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             tts?.speak(chunk, queueMode, null, utteranceId)
 
-            if (index < chunks.lastIndex) {
-                playSilentUtterance(250L, "${utteranceId}_pause")
+            if (!isLast) {
+                playSilentUtterance(250L, "marco_pause_${sessionId}_$index")
             }
         }
     }
 
     private fun playSilentUtterance(durationMs: Long, utteranceId: String) {
-        tts?.playSilentUtterance(durationMs, TextToSpeech.QUEUE_ADD, utteranceId)
+        try {
+            tts?.playSilentUtterance(durationMs, TextToSpeech.QUEUE_ADD, utteranceId)
+        } catch (_: Exception) {
+        }
     }
 
     fun stop() {
-        tts?.stop()
+        activeSessionId = ++speechSessionCounter
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
     }
 
     fun shutdown() {
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
-        isReady = false
+        isShutdown = true
+        activeSessionId = ++speechSessionCounter
+        pendingText = null
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        } finally {
+            tts = null
+            isReady = false
+        }
     }
 }
