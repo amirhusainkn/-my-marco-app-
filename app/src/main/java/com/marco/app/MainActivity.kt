@@ -21,21 +21,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var chatScrollView: ScrollView
     private lateinit var chatContainer: LinearLayout
-    private lateinit var features: MarcoFeatures
     private lateinit var speaker: MarcoSpeaker
     private lateinit var listener: MarcoListener
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var welcomeSpoken = false
     private var welcomeScheduled = false
+    private var isProcessingCommand = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         try {
             if (granted) {
-                sayAndShow("Microphone active hai, sir.")
-                if (::listener.isInitialized) {
+                statusText.text = "Microphone active hai, sir."
+                if (::listener.isInitialized && !isProcessingCommand) {
                     listener.startListening()
                 }
             } else {
@@ -57,8 +57,6 @@ class MainActivity : AppCompatActivity() {
         chatContainer = findViewById(R.id.chatContainer)
 
         try {
-            features = MarcoFeatures(this)
-
             listener = MarcoListener(
                 context = this,
                 onStatus = { status ->
@@ -71,10 +69,14 @@ class MainActivity : AppCompatActivity() {
                 onResult = { heardText ->
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
-                            if (heardText.isNotBlank()) {
-                                processUserSpeech(heardText)
+                            val cleanText = heardText.trim()
+                            if (cleanText.isNotEmpty()) {
+                                processUserSpeech(cleanText)
                             } else {
-                                sayAndShow("Sir, kuch samajh nahi aaya. Dobara boliye.")
+                                if (!isProcessingCommand) {
+                                    statusText.text = "Listening..."
+                                    checkMicAndListen()
+                                }
                             }
                         }
                     }
@@ -119,15 +121,15 @@ class MainActivity : AppCompatActivity() {
                 onDoneSpeaking = {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
-                            checkMicAndListen()
+                            mainHandler.postDelayed({
+                                if (!isFinishing && !isDestroyed && !isProcessingCommand) {
+                                    checkMicAndListen()
+                                }
+                            }, 350L)
                         }
                     }
                 }
             )
-
-            if (::features.isInitialized && ::speaker.isInitialized) {
-                features.attachSpeaker(speaker)
-            }
         } catch (e: Exception) {
             statusText.text = "Startup issue: ${e.message}"
             addChatBubble("Startup error: ${e.localizedMessage ?: e.message}", isUser = false)
@@ -152,9 +154,11 @@ class MainActivity : AppCompatActivity() {
                 if (::speaker.isInitialized) {
                     speaker.speak(message)
                 } else {
+                    isProcessingCommand = false
                     checkMicAndListen()
                 }
             } catch (_: Exception) {
+                isProcessingCommand = false
                 checkMicAndListen()
             }
         }
@@ -169,7 +173,7 @@ class MainActivity : AppCompatActivity() {
             ) == PackageManager.PERMISSION_GRANTED
 
             if (granted) {
-                if (::listener.isInitialized) {
+                if (::listener.isInitialized && !isProcessingCommand) {
                     listener.startListening()
                 }
             } else {
@@ -181,6 +185,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun processUserSpeech(userText: String) {
+        if (isProcessingCommand) return
+        isProcessingCommand = true
+
         try {
             if (::listener.isInitialized) {
                 listener.pauseListening()
@@ -189,7 +196,7 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Checking local memory..."
 
             val reply = try {
-                val rawReply = features.handleCommand(userText)
+                val rawReply = handleMarcoFeaturesInput(this, userText)
                 if (rawReply.isBlank()) {
                     "Sir, is command ka koi jawab nahi mila."
                 } else {
@@ -201,9 +208,12 @@ class MainActivity : AppCompatActivity() {
                 "Reply error: ${e.localizedMessage ?: e.message}"
             }
 
+            isProcessingCommand = false
             sayAndShow(reply)
         } catch (e: Exception) {
+            isProcessingCommand = false
             statusText.text = "Reply error: ${e.message}"
+            checkMicAndListen()
         }
     }
 
@@ -251,6 +261,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        isProcessingCommand = true
         mainHandler.removeCallbacksAndMessages(null)
         try {
             if (::listener.isInitialized) {
