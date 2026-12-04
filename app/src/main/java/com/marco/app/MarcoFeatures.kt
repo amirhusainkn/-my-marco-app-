@@ -1,237 +1,502 @@
 package com.marco.app
 
 import android.content.Context
-import android.content.SharedPreferences
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-enum class MarcoLanguage {
-    HINDI,
-    ENGLISH,
-    URDU
+private const val MARCO_PREFS_NAME = "marco_memory_prefs"
+private const val QA_SET_KEY = "marco_saved_qa_entries"
+private const val LEARNED_DATE_PREFIX = "marco_learned_date_"
+
+private var pendingConfirmQuestion: String? = null
+private var pendingConfirmAnswer: String? = null
+private var awaitingSaveConfirmation: Boolean = false
+
+private var pendingDeleteQuestion: String? = null
+private var pendingDeleteAnswer: String? = null
+private var awaitingDeleteConfirmation: Boolean = false
+
+private var lastSavedPair: Pair<String, String>? = null
+private var lastPresentedQaPair: Pair<String, String>? = null
+
+private val cancelSavePhrases = listOf(
+    "नहीं मार्को", "नहीं सेव करना", "यह नहीं सेव करना", "इसे नहीं सेव करना",
+    "ऐसा न करो", "ऐसा मत करो", "मत करो इसे सेव", "इसे सेव मत करो",
+    "सेव मत करो", "मत करो", "इसकी जरूरत नहीं", "इसकी ज़रूरत नहीं",
+    "हमारी जरूरत नहीं", "हमारी ज़रूरत नहीं", "रहने दो", "कैंसिल", "रद्द करो",
+    "nahi marco", "nahi save karna", "yeh nahi save karna", "ise nahi save karna",
+    "aisa na karo", "aisa mat karo", "mat karo ise save", "save mat karo",
+    "mat karo", "iski zaroorat nahi", "hamari zaroorat nahi", "rehne do", "cancel"
+)
+
+private val confirmSavePhrases = listOf(
+    "हाँ", "हां", "यस", "yes", "ओके", "ok", "okay",
+    "ठीक है", "ठीक है कर दो", "सेव कर दो", "कर दो", "बिल्कुल", "जी सर",
+    "haan", "kar do", "save kar do", "theek hai kar do", "bilkul", "ji sir"
+)
+
+private val askToneKeywords = listOf(
+    "बताओ", "बताना", "बताइए", "बताओ जरा", "बताओ ज़रा", "बताना जरा", "बताना ज़रा",
+    "क्या है", "क्या हैं", "कौन है", "कौन हैं", "कौन सा", "कौन सी",
+    "किस तरह का", "किस तरह की", "क्या नंबर",
+    "कितना है", "कितनी है", "कितने हैं", "कितने बजे",
+    "कहाँ है", "कहाँ हैं", "कब है", "कैसे है", "दिखाओ", "दिखाना",
+    "कृपया बताइए", "जानकारी दीजिए", "क्या रिकॉर्ड",
+    "tell me", "what is", "what's", "who is", "how much", "how many",
+    "where is", "show me", "details please", "kya hai", "batao na", "zara batana"
+)
+
+private val learnedWhenPhrases = listOf(
+    "यह कब सीखा", "ये कब सीखा", "कब सीखा", "कब सीखा था", "कब सीखा है",
+    "कब बताया था", "कब सेव किया", "कब याद किया", "किस तारीख को सीखा",
+    "kab seekha", "kab sikhaya", "kab bataya tha", "kab save kiya"
+)
+
+private val timeQueryPhrases = listOf(
+    "टाइम", "समय", "time", "kya time hua", "kitne baje", "कितने बजे",
+    "टाइम बताओ", "समय बताओ", "what time is it", "current time"
+)
+
+private fun marcoPrefs(context: Context) =
+    context.applicationContext.getSharedPreferences(MARCO_PREFS_NAME, Context.MODE_PRIVATE)
+
+private fun normalizeMarcoText(input: String): String {
+    return input
+        .lowercase(Locale.ROOT)
+        .replace(Regex("[?？।!.,:;\"'\\-()\\[\\]{}]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
 
-class MarcoFeatures(private val context: Context) {
+private fun currentDateLabel(): String {
+    val sdf = SimpleDateFormat("dd MMM yyyy", Locale("hi", "IN"))
+    return sdf.format(Date())
+}
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences("marco_memory_prefs", Context.MODE_PRIVATE)
+private fun isTimeQuery(rawText: String): Boolean {
+    val norm = normalizeMarcoText(rawText)
+    if (norm.isBlank()) return false
+    return timeQueryPhrases.any { phrase ->
+        val pNorm = normalizeMarcoText(phrase)
+        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+    }
+}
 
-    private var speaker: MarcoSpeaker? = null
-    private var pendingQuestion: String? = null
-    private var pendingAnswer: String? = null
-    private var pendingDeleteKey: String? = null
+private fun answerTimeQuery(): String {
+    val formatter = SimpleDateFormat("hh:mm a", Locale.getDefault())
+    val currentTime = formatter.format(Date())
+    return "सर, टाइम देखा जा रहा है। अभी $currentTime हो रहा है।"
+}
 
-    companion object {
-        private const val KEY_LANGUAGE = "marco_language"
-        private const val LEARNED_DATE_PREFIX = "learned_date_"
+private fun saveLearnedDateForQuestion(context: Context, question: String) {
+    val normQ = normalizeMarcoText(question)
+    if (normQ.isBlank()) return
+    val prefs = marcoPrefs(context)
+    val key = LEARNED_DATE_PREFIX + normQ.hashCode()
+    if (!prefs.contains(key)) {
+        prefs.edit().putString(key, currentDateLabel()).apply()
+    }
+}
+
+private fun getLearnedDateForQuestion(context: Context, question: String): String? {
+    val normQ = normalizeMarcoText(question)
+    if (normQ.isBlank()) return null
+    return marcoPrefs(context).getString(LEARNED_DATE_PREFIX + normQ.hashCode(), null)
+}
+
+private fun removeLearnedDateForQuestion(context: Context, question: String) {
+    val normQ = normalizeMarcoText(question)
+    if (normQ.isBlank()) return
+    marcoPrefs(context).edit().remove(LEARNED_DATE_PREFIX + normQ.hashCode()).apply()
+}
+
+private fun isDuplicateEntry(context: Context, question: String, answer: String): Boolean {
+    val qNorm = normalizeMarcoText(question)
+    val aNorm = normalizeMarcoText(answer)
+    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return false
+    return entries.any { entry ->
+        val sep = entry.indexOf("::")
+        if (sep <= 0) false
+        else {
+            val savedQ = normalizeMarcoText(entry.substring(0, sep))
+            val savedA = normalizeMarcoText(entry.substring(sep + 2))
+            savedQ == qNorm && savedA == aNorm
+        }
+    }
+}
+
+private fun trainQuestionAnswerInternal(context: Context, question: String, answer: String) {
+    val prefs = marcoPrefs(context)
+    val currentSet = (prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()).toMutableSet()
+    val qNorm = normalizeMarcoText(question)
+    currentSet.removeAll { entry ->
+        val sep = entry.indexOf("::")
+        sep > 0 && normalizeMarcoText(entry.substring(0, sep)) == qNorm
+    }
+    currentSet.add("${question.trim()}::${answer.trim()}")
+    prefs.edit().putStringSet(QA_SET_KEY, currentSet).apply()
+}
+
+private fun saveQaWithDate(context: Context, question: String, answer: String): Boolean {
+    val cleanQ = question.trim()
+    val cleanA = answer.trim()
+    if (cleanQ.isBlank() || cleanA.isBlank()) return false
+    if (isDuplicateEntry(context, cleanQ, cleanA)) return false
+
+    trainQuestionAnswerInternal(context, cleanQ, cleanA)
+    saveLearnedDateForQuestion(context, cleanQ)
+    lastSavedPair = cleanQ to cleanA
+    lastPresentedQaPair = cleanQ to cleanA
+    return true
+}
+
+private fun stripSpeakerPrefix(text: String): String {
+    return text.trim()
+        .replace(
+            Regex(
+                "^(?:dekho[,\\s]+|देखो[,\\s]+|bhai[,\\s]+|भाई[,\\s]+|marco[,\\s]+|marko[,\\s]+|mark[,\\s]+|मार्को[,\\s]+|मार्क[,\\s]+|bhai marco[,\\s]+|मार्को भाई[,\\s]+)+",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
+        .replace(
+            Regex(
+                "(?:[,\\s]+)?(?:यह सेव करो|ये सेव करो|इसे सेव करो|सेव करो|सेव कर लो|यह याद रखो|याद रखो|yeh save karo|ye save karo|ise save karo|save karo|yaad rakho)$",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
+        .trim()
+}
+
+private fun isAskOrQueryTone(rawText: String): Boolean {
+    val norm = normalizeMarcoText(rawText)
+    if (norm.endsWith("?") || norm.endsWith("？")) return true
+    return askToneKeywords.any { kw ->
+        val kwNorm = normalizeMarcoText(kw)
+        kwNorm.isNotEmpty() && (norm == kwNorm || norm.startsWith("$kwNorm ") || norm.endsWith(" $kwNorm") || " $kwNorm " in " $norm ")
+    }
+}
+
+private fun isLearnedWhenQuery(rawText: String): Boolean {
+    val norm = normalizeMarcoText(rawText)
+    return learnedWhenPhrases.any { phrase ->
+        val pNorm = normalizeMarcoText(phrase)
+        pNorm.isNotEmpty() && (pNorm in norm || norm in pNorm)
+    }
+}
+
+private fun extractSubjectFromQuery(rawText: String): String {
+    val cleaned = stripSpeakerPrefix(rawText)
+        .replace(Regex("[?？।!]+$"), "")
+        .trim()
+    val withoutQuestionWords = cleaned
+        .replace(
+            Regex(
+                "^(?:मुझे बताओ कि|मुझे बताओ|बताओ कि|बताओ जरा|बताओ ज़रा|बताओ|बताना जरा|बताना ज़रा|बताना|बताइए|क्या है|क्या हैं|कौन है|कौन हैं|कौन सा|कौन सी|किस तरह का|किस तरह की|कितना है|कितनी है|कितने हैं|कहाँ है|कहाँ हैं|कब है|कैसे है|दिखाओ|दिखाना|tell me|what is|what's|who is|where is|how much|how many|show me)\\s+",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
+        .replace(
+            Regex(
+                "\\s+(?:क्या है|क्या हैं|कौन है|कौन हैं|कौन सा|कौन सी|किस तरह का|किस तरह की|कितना है|कितनी है|कितने हैं|कहाँ है|कहाँ हैं|बताओ|बताना|बताइए|क्या हुआ है)$",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
+        .trim()
+    return if (withoutQuestionWords.isNotEmpty()) withoutQuestionWords else cleaned
+}
+
+private fun buildQaFromStatement(rawText: String): Pair<String, String>? {
+    val cleaned = stripSpeakerPrefix(rawText)
+    if (cleaned.isEmpty() || isAskOrQueryTone(cleaned)) return null
+
+    val meraNaamMatch = Regex("^(?:मेरा नाम|mera naam)\\s+(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
+        .find(cleaned)
+    if (meraNaamMatch != null) {
+        val value = meraNaamMatch.groupValues[1].trim()
+        if (value.isNotEmpty()) {
+            return "मेरा नाम क्या है" to "सर आपका नाम $value है"
+        }
     }
 
-    fun attachSpeaker(marcoSpeaker: MarcoSpeaker) {
-        speaker = marcoSpeaker
-    }
-
-    fun switchLanguage(language: MarcoLanguage) {
-        prefs.edit().putString(KEY_LANGUAGE, language.name).apply()
-    }
-
-    fun getLanguage(): MarcoLanguage {
-        val saved = prefs.getString(KEY_LANGUAGE, MarcoLanguage.HINDI.name)
-        return try {
-            MarcoLanguage.valueOf(saved ?: MarcoLanguage.HINDI.name)
-        } catch (_: Exception) {
-            MarcoLanguage.HINDI
+    val kisiKaNaamMatch = Regex("^(.+?)\\s+(?:का नाम|ka naam)\\s+(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
+        .find(cleaned)
+    if (kisiKaNaamMatch != null) {
+        val owner = kisiKaNaamMatch.groupValues[1].trim()
+        val valName = kisiKaNaamMatch.groupValues[2].trim()
+        if (owner.isNotEmpty() && valName.isNotEmpty()) {
+            val fixedOwner = owner.replace(Regex("^मेरे\\b"), "आपके").replace(Regex("^मेरा\\b"), "आपका")
+            return "$owner का नाम क्या है" to "सर $fixedOwner का नाम $valName है"
         }
     }
 
-    fun handleCommand(command: String): String {
-        val clean = command.trim()
-        if (clean.isEmpty()) {
-            return when (getLanguage()) {
-                MarcoLanguage.ENGLISH -> "Sir, I did not hear anything. Please speak again."
-                MarcoLanguage.URDU -> "Janab, mujhe kuch sunai nahi diya, dobara farmayein."
-                MarcoLanguage.HINDI -> "Sir, maine kuch suna nahi, dobara boliye."
-            }
+    val statementMatch = Regex("^(.+?)\\s+(?:है|hain|hai)$", RegexOption.IGNORE_CASE)
+        .find(cleaned)
+    if (statementMatch != null) {
+        val subject = statementMatch.groupValues[1].trim()
+        if (subject.isNotEmpty() && !subject.contains("क्या") && !subject.contains("kya")) {
+            return "$subject क्या है" to "सर $subject है"
         }
+    }
 
-        val lower = clean.lowercase(Locale.ROOT)
+    return null
+}
 
-        // Agar pehle se koi save ya delete confirmation pending hai
-        if (pendingQuestion != null && pendingAnswer != null) {
-            return handlePendingSaveConfirmation(clean, lower)
-        }
+private fun applyCorrectionIfAny(rawInput: String): Pair<String, String>? {
+    val trimmed = stripSpeakerPrefix(rawInput)
+    val correctionMarkers = listOf(
+        "यह मेरा नाम नहीं है", "ये मेरा नाम नहीं है", "मेरा नाम नहीं है",
+        "बल्कि", "बदले में", "सही करो", "यह मेरे अब्बू का नाम", "मेरे अब्बू का नाम"
+    )
+    val hasMarker = correctionMarkers.any { normalizeMarcoText(it) in normalizeMarcoText(trimmed) }
+    if (!hasMarker) return null
 
-        if (pendingDeleteKey != null) {
-            return handlePendingDeleteConfirmation(clean, lower)
+    val abbuMatch = Regex("(?:मेरे अब्बू का नाम|अब्बू का नाम)\\s+(.+?)(?:\\s+(?:है|तो अब सेव कर लो|सेव कर लो))?$", RegexOption.IGNORE_CASE)
+        .find(trimmed)
+    if (abbuMatch != null) {
+        val abbuName = abbuMatch.groupValues[1].trim()
+        if (abbuName.isNotEmpty()) {
+            return "मेरे अब्बू का नाम क्या है" to "सर आपके अब्बू का नाम $abbuName है"
         }
+    }
 
-        // Bhasha badalne ka niyam
-        if (lower.contains("english mein") || lower.contains("speak english") || lower == "english") {
-            switchLanguage(MarcoLanguage.ENGLISH)
-            return "Okay Sir, I will speak in English now."
-        }
-        if (lower.contains("urdu mein") || lower.contains("speak urdu") || lower == "urdu") {
-            switchLanguage(MarcoLanguage.URDU)
-            return "Ji zaroor Janab, ab main Urdu mein baat karunga."
-        }
-        if (lower.contains("hindi mein") || lower.contains("speak hindi") || lower == "hindi") {
-            switchLanguage(MarcoLanguage.HINDI)
-            return "Ji Sir, ab main Hindi mein baat karunga."
-        }
+    return buildQaFromStatement(trimmed)
+}
 
-        // Kisi cheez ke baare mein poochhna ya yaad dilana
-        val learnedDateMatch = parseLearnedDateQuery(clean, lower)
-        if (learnedDateMatch != null) {
-            val savedDate = prefs.getString(LEARNED_DATE_PREFIX + learnedDateMatch, null)
-            return if (savedDate != null) {
-                "Sir, maine \"$learnedDateMatch\" ki yeh baat $savedDate ko seekhi thi."
+private fun requestSaveConfirmation(question: String, answer: String): String {
+    pendingConfirmQuestion = question
+    pendingConfirmAnswer = answer
+    awaitingSaveConfirmation = true
+    return "सर, मैं यह सेव कर रहा हूँ: '$answer' — क्या सर मैं कर दूँ?"
+}
+
+private fun clearPendingSaveConfirmation() {
+    pendingConfirmQuestion = null
+    pendingConfirmAnswer = null
+    awaitingSaveConfirmation = false
+}
+
+private fun handlePendingSaveConfirmation(context: Context, rawInput: String): String? {
+    if (!awaitingSaveConfirmation) return null
+    val norm = normalizeMarcoText(rawInput)
+
+    val correctedPair = applyCorrectionIfAny(rawInput)
+    if (correctedPair != null) {
+        return requestSaveConfirmation(correctedPair.first, correctedPair.second)
+    }
+
+    val isCancel = cancelSavePhrases.any { phrase ->
+        val pNorm = normalizeMarcoText(phrase)
+        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+    }
+    if (isCancel) {
+        clearPendingSaveConfirmation()
+        return "ठीक है सर, फिर मैं इसे सेव नहीं करता हूँ।"
+    }
+
+    val isConfirm = confirmSavePhrases.any { phrase ->
+        val pNorm = normalizeMarcoText(phrase)
+        pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+    }
+    if (isConfirm) {
+        val q = pendingConfirmQuestion
+        val a = pendingConfirmAnswer
+        clearPendingSaveConfirmation()
+        if (!q.isNullOrBlank() && !a.isNullOrBlank()) {
+            val saved = saveQaWithDate(context, q, a)
+            return if (saved) {
+                "जी सर, सेव कर लिया है: '$a'।"
             } else {
-                "Sir, mujhe \"$learnedDateMatch\" ke seekhne ki tareekh yaad nahi hai."
+                "सर, यह जानकारी पहले से मेमोरी में मौजूद है, इसलिए दोबारा सेव नहीं की है।"
             }
         }
-
-        // Delete karne ki command
-        if (lower.startsWith("bhool jao ") || lower.startsWith("delete ") || lower.startsWith("mita do ")) {
-            val target = clean
-                .removePrefix("bhool jao ")
-                .removePrefix("delete ")
-                .removePrefix("mita do ")
-                .trim()
-                .lowercase(Locale.ROOT)
-
-            val matchedKey = findMatchingKey(target)
-            if (matchedKey != null) {
-                pendingDeleteKey = matchedKey
-                return "Sir, kya main \"$matchedKey\" ki yaad mita doon? Haan ya na mein jawab dein."
-            }
-            return "Sir, mujhe \"$target\" se judi koi yaad nahi mili."
-        }
-
-        // Nayi baat seekhane / save karne ki command (jaise: "mera naam ... hai" ya "X ka matlab Y hai")
-        val taughtPair = extractQuestionAndAnswer(clean, lower)
-        if (taughtPair != null) {
-            pendingQuestion = taughtPair.first
-            pendingAnswer = taughtPair.second
-            return "Sir, kya main yeh yaad rakh loon ke \"${taughtPair.first}\" ka jawab \"${taughtPair.second}\" hai? Kya Sir main kar doon?"
-        }
-
-        // Pehle se save ki gayi baaton mein jawab dhoondhna
-        val matchedKey = findMatchingKey(lower)
-        if (matchedKey != null) {
-            val savedAnswer = prefs.getString(matchedKey, null)
-            if (!savedAnswer.isNullOrBlank()) {
-                return savedAnswer
-            }
-        }
-
-        // Agar kisi vishay (jaise namaz ya koi aur baat) ki jankari memory mein nahi hai
-        if (lower.contains("namaz") || lower.contains("kya hai") || lower.contains("kaun hai") || lower.contains("batao")) {
-            return "Sir, mujhe is baare mein abhi poori jaankari nahi hai. Agar aap chahein to mujhe sikha sakte hain."
-        }
-
-        return "Sir, aapne kaha: \"$clean\". Main is baat ko samajh gaya hoon."
+        return "जी सर, सेव कर दिया गया है।"
     }
 
-    private fun handlePendingSaveConfirmation(clean: String, lower: String): String {
-        val q = pendingQuestion
-        val a = pendingAnswer
+    return "सर, बताइए—क्या मैं इसे सेव कर दूँ, या रहने दूँ?"
+}
 
-        if (isYes(lower)) {
-            if (q != null && a != null) {
-                val key = q.trim().lowercase(Locale.ROOT)
-                val dateStr = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
-                prefs.edit()
-                    .putString(key, a.trim())
-                    .putString(LEARNED_DATE_PREFIX + key, dateStr)
-                    .apply()
-            }
-            pendingQuestion = null
-            pendingAnswer = null
-            return "Theek hai Sir, maine yeh baat yaad rakh li hai."
+private fun findTrainedAnswerDirect(context: Context, query: String): String? {
+    val qNorm = normalizeMarcoText(extractSubjectFromQuery(query))
+    val rawNorm = normalizeMarcoText(query)
+    val entries = marcoPrefs(context).getStringSet(QA_SET_KEY, emptySet()) ?: return null
+
+    for (entry in entries) {
+        val sep = entry.indexOf("::")
+        if (sep <= 0) continue
+        val originalQ = entry.substring(0, sep).trim()
+        val savedQ = normalizeMarcoText(originalQ)
+        val savedA = entry.substring(sep + 2).trim()
+
+        val matched = (qNorm.isNotEmpty() && (savedQ == qNorm || qNorm in savedQ || savedQ in qNorm)) ||
+            (rawNorm.isNotEmpty() && (savedQ == rawNorm || savedQ in rawNorm))
+
+        if (matched) {
+            lastPresentedQaPair = originalQ to savedA
+            return savedA
         }
+    }
+    return null
+}
 
-        if (isNo(lower)) {
-            pendingQuestion = null
-            pendingAnswer = null
-            return "Theek hai Sir, maine yeh save nahi kiya."
-        }
+private fun formatUnknownSubjectMessage(rawQuery: String): String {
+    val cleaned = stripSpeakerPrefix(rawQuery)
+        .replace(Regex("[?？।!]+$"), "")
+        .trim()
+    val normCleaned = normalizeMarcoText(cleaned)
 
-        return "Sir, kripya batayein — kya main yeh yaad rakh loon? Haan ya na boliye."
+    val namazMatch = Regex(
+        "(?:फज्र|फ़ज्र|जुहर|ज़ुहर|जोहर|असर|मगरिब|मग़रिब|इशा|जुमा|जुम्मा)\\s*(?:की|का|के)?\\s*(?:नमाज|नमाज़)",
+        RegexOption.IGNORE_CASE
+    ).find(cleaned)
+    if (namazMatch != null) {
+        val namazLabel = namazMatch.value.trim()
+        return "सर, मुझे $namazLabel के बारे में नहीं पता।"
     }
 
-    private fun handlePendingDeleteConfirmation(clean: String, lower: String): String {
-        val key = pendingDeleteKey
-        if (isYes(lower)) {
-            if (key != null) {
-                prefs.edit()
-                    .remove(key)
-                    .remove(LEARNED_DATE_PREFIX + key)
-                    .apply()
-            }
-            pendingDeleteKey = null
-            return "Theek hai Sir, maine yeh yaad mita di."
-        }
+    val subject = extractSubjectFromQuery(rawQuery)
+        .replace(Regex("^(?:का|की|के)\\s+"), "")
+        .trim()
 
-        if (isNo(lower)) {
-            pendingDeleteKey = null
-            return "Theek hai Sir, maine ise rehne diya."
-        }
-
-        return "Sir, kya main is yaad ko mita doon? Haan ya na mein batayein."
-    }
-
-    private fun isYes(lower: String): Boolean {
-        return lower == "haan" || lower == "ha" || lower == "yes" ||
-            lower.contains("save kar do") || lower.contains("kar do") ||
-            lower.contains("theek hai") || lower.contains("ok") || lower.contains("ji")
-    }
-
-    private fun isNo(lower: String): Boolean {
-        return lower == "nahi" || lower == "nahin" || lower == "no" ||
-            lower.contains("rehnedo") || lower.contains("rahne do") ||
-            lower.contains("cancel") || lower.contains("mat karo")
-    }
-
-    private fun parseLearnedDateQuery(clean: String, lower: String): String? {
-        if (!lower.contains("kab seekha") && !lower.contains("kis tareekh") && !lower.contains("kab yaad kiya")) {
-            return null
-        }
-        val cleaned = lower
-            .replace("yeh kab seekha", "")
-            .replace("kab seekha", "")
-            .replace("kis tareekh ko seekha", "")
-            .replace("kab yaad kiya", "")
-            .trim()
-        return if (cleaned.isNotEmpty()) findMatchingKey(cleaned) ?: cleaned else null
-    }
-
-    private fun extractQuestionAndAnswer(clean: String, lower: String): Pair<String, String>? {
-        val separators = listOf(" ka matlab hai ", " ka matlab ", " ka jawab hai ", " hai ")
-        for (sep in separators) {
-            val idx = lower.indexOf(sep)
-            if (idx > 0) {
-                val left = clean.substring(0, idx).trim()
-                val right = clean.substring(idx + sep.length).trim()
-                if (left.isNotEmpty() && right.isNotEmpty()) {
-                    return Pair(left, right)
-                }
-            }
-        }
-        return null
-    }
-
-    private fun findMatchingKey(query: String): String? {
-        val q = query.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty()) return null
-
-        val allKeys = prefs.all.keys.filter {
-            it != KEY_LANGUAGE && !it.startsWith(LEARNED_DATE_PREFIX)
-        }
-
-        if (allKeys.contains(q)) return q
-        return allKeys.firstOrNull { key ->
-            q.contains(key) || key.contains(q)
-        }
+    return when {
+        subject.isNotEmpty() && ("नंबर" in normCleaned || "number" in normCleaned) ->
+            "सर, मुझे $subject के बारे में नहीं पता।"
+        subject.isNotEmpty() ->
+            "सर, मुझे $subject के बारे में नहीं पता।"
+        else ->
+            "सर, यह बात मुझे नहीं पता।"
     }
 }
 
+private fun answerLearnedWhenQuery(context: Context, rawText: String): String {
+    val subject = extractSubjectFromQuery(rawText)
+    val candidateQ = if (subject.isNotEmpty() && !subject.contains("कब") && !subject.contains("सीखा")) {
+        if (subject.endsWith("क्या है")) subject else "$subject क्या है"
+    } else {
+        lastPresentedQaPair?.first ?: lastSavedPair?.first
+    }
+
+    if (!candidateQ.isNullOrBlank()) {
+        val dateStr = getLearnedDateForQuestion(context, candidateQ)
+        if (!dateStr.isNullOrBlank()) {
+            return "सर, आपने यह मुझे $dateStr को बताया था और मैं $dateStr को सीखा।"
+        }
+    }
+
+    val fallbackDate = lastPresentedQaPair?.first?.let { getLearnedDateForQuestion(context, it) }
+        ?: lastSavedPair?.first?.let { getLearnedDateForQuestion(context, it) }
+    if (!fallbackDate.isNullOrBlank()) {
+        return "सर, आपने यह मुझे $fallbackDate को बताया था और मैं $fallbackDate को सीखा।"
+    }
+
+    return "सर, अभी इसके सीखे जाने की तारीख़ का रिकॉर्ड मौजूद नहीं है।"
+}
+
+private fun prepareGeneralDeletePrompt(): String {
+    val pairToDelete = lastPresentedQaPair ?: lastSavedPair
+    if (pairToDelete != null) {
+        pendingDeleteQuestion = pairToDelete.first
+        pendingDeleteAnswer = pairToDelete.second
+        awaitingDeleteConfirmation = true
+        return "जी सर, क्या मैं '${pairToDelete.first}' वाला रिकॉर्ड मेमोरी से डिलीट कर दूँ?"
+    }
+    return "जी सर, अभी डिलीट करने के लिए कोई सेव किया हुआ रिकॉर्ड नहीं मिल रहा है।"
+}
+
+private fun deleteConfirmedCandidate(context: Context): Boolean {
+    val targetQ = pendingDeleteQuestion
+    clearDeleteConfirmationState()
+    if (targetQ.isNullOrBlank()) return false
+
+    val targetNorm = normalizeMarcoText(targetQ)
+    val prefs = marcoPrefs(context)
+    val existingEntries = prefs.getStringSet(QA_SET_KEY, emptySet()) ?: emptySet()
+    val updatedEntries = existingEntries.filterNot { entry ->
+        val sep = entry.indexOf("::")
+        if (sep <= 0) false
+        else normalizeMarcoText(entry.substring(0, sep).trim()) == targetNorm
+    }.toSet()
+
+    val removedFromPrefs = updatedEntries.size < existingEntries.size
+    if (removedFromPrefs) {
+        prefs.edit().putStringSet(QA_SET_KEY, updatedEntries).apply()
+        removeLearnedDateForQuestion(context, targetQ)
+        if (lastSavedPair != null && normalizeMarcoText(lastSavedPair!!.first) == targetNorm) {
+            lastSavedPair = null
+        }
+        if (lastPresentedQaPair != null && normalizeMarcoText(lastPresentedQaPair!!.first) == targetNorm) {
+            lastPresentedQaPair = null
+        }
+    }
+    return removedFromPrefs
+}
+
+private fun clearDeleteConfirmationState() {
+    awaitingDeleteConfirmation = false
+    pendingDeleteQuestion = null
+    pendingDeleteAnswer = null
+}
+
+fun handleMarcoFeaturesInput(context: Context, rawInput: String): String {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return "सर, कृपया कुछ बोलें या लिखें।"
+
+    if (awaitingSaveConfirmation) {
+        val confirmResult = handlePendingSaveConfirmation(context, trimmed)
+        if (confirmResult != null) return confirmResult
+    }
+
+    if (awaitingDeleteConfirmation) {
+        val norm = normalizeMarcoText(trimmed)
+        val isCancel = cancelSavePhrases.any { phrase ->
+            val pNorm = normalizeMarcoText(phrase)
+            pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+        }
+        if (isCancel) {
+            clearDeleteConfirmationState()
+            return "ठीक है सर, रिकॉर्ड डिलीट नहीं किया गया है।"
+        }
+        val isConfirm = confirmSavePhrases.any { phrase ->
+            val pNorm = normalizeMarcoText(phrase)
+            pNorm.isNotEmpty() && (norm == pNorm || pNorm in norm)
+        }
+        if (isConfirm) {
+            val deleted = deleteConfirmedCandidate(context)
+            return if (deleted) {
+                "जी सर, रिकॉर्ड मेमोरी से डिलीट कर दिया गया है।"
+            } else {
+                "सर, डिलीट करने के लिए कोई रिकॉर्ड नहीं मिला।"
+            }
+        }
+        return "सर, बताइए—क्या मैं यह रिकॉर्ड डिलीट कर दूँ, या रहने दूँ?"
+    }
+
+    val norm = normalizeMarcoText(trimmed)
+    if ("डिलीट" in norm || "delete" in norm || "हटाओ" in norm || "मिटाओ" in norm) {
+        return prepareGeneralDeletePrompt()
+    }
+
+    if (isTimeQuery(trimmed)) {
+        return answerTimeQuery()
+    }
+
+    if (isLearnedWhenQuery(trimmed)) {
+        return answerLearnedWhenQuery(context, trimmed)
+    }
+
+    val trainedAnswer = findTrainedAnswerDirect(context, trimmed)
+    if (trainedAnswer != null) {
+        return trainedAnswer
+    }
+
+    val builtQa = buildQaFromStatement(trimmed)
+    if (builtQa != null) {
+        return requestSaveConfirmation(builtQa.first, builtQa.second)
+    }
+
+    return formatUnknownSubjectMessage(trimmed)
+}
