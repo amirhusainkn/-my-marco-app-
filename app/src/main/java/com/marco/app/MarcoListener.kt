@@ -2,6 +2,10 @@ package com.marco.app
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,7 +15,6 @@ import android.speech.SpeechRecognizer
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.net.Proxy
 import java.util.zip.ZipInputStream
 import org.json.JSONObject
 
@@ -23,12 +26,19 @@ class MarcoListener(
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListeningActive = false
     private var isPaused = false
     private var isDestroyed = false
     private var errorRetryCount = 0
+    private var lastDispatchedText: String = ""
+    private var lastDispatchedAt: Long = 0L
+
+    private var savedNotificationVol: Int? = null
+    private var savedSystemVol: Int? = null
+    private var beepSuppressed = false
 
     private var voskModel: Any? = null
     private var voskService: Any? = null
@@ -47,8 +57,84 @@ class MarcoListener(
     }
 
     private fun postResult(text: String) {
-        if (!isDestroyed) {
-            mainHandler.post { onResult(text) }
+        if (isDestroyed) return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        if (clean.equals(lastDispatchedText, ignoreCase = true) && (now - lastDispatchedAt) < 1800L) {
+            return
+        }
+        lastDispatchedText = clean
+        lastDispatchedAt = now
+
+        mainHandler.post { onResult(clean) }
+    }
+
+    private fun isOnlineAvailable(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val network = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(network) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } else {
+                @Suppress("DEPRECATION")
+                val info = cm.activeNetworkInfo
+                @Suppress("DEPRECATION")
+                info != null && info.isConnected
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun muteBeepForListening() {
+        if (beepSuppressed) return
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                savedNotificationVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+                savedSystemVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+            } else {
+                @Suppress("DEPRECATION")
+                am.setStreamMute(AudioManager.STREAM_NOTIFICATION, true)
+                @Suppress("DEPRECATION")
+                am.setStreamMute(AudioManager.STREAM_SYSTEM, true)
+            }
+            beepSuppressed = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restoreBeepAfterListening() {
+        if (!beepSuppressed) return
+        val am = audioManager
+        try {
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    savedNotificationVol?.let { vol ->
+                        am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, vol, 0)
+                    }
+                    savedSystemVol?.let { vol ->
+                        am.setStreamVolume(AudioManager.STREAM_SYSTEM, vol, 0)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.setStreamMute(AudioManager.STREAM_NOTIFICATION, false)
+                    @Suppress("DEPRECATION")
+                    am.setStreamMute(AudioManager.STREAM_SYSTEM, false)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            savedNotificationVol = null
+            savedSystemVol = null
+            beepSuppressed = false
         }
     }
 
@@ -72,8 +158,9 @@ class MarcoListener(
     private fun copyAssetDirRecursively(assetPath: String, targetDir: File) {
         val children = appContext.assets.list(assetPath)
         if (children == null || children.isEmpty()) {
-            if (!targetDir.parentFile?.exists()!!) {
-                targetDir.parentFile?.mkdirs()
+            val parent = targetDir.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
             }
             appContext.assets.open(assetPath).use { input ->
                 FileOutputStream(targetDir).use { output ->
@@ -185,6 +272,7 @@ class MarcoListener(
 
                 override fun onError(error: Int) {
                     isListeningActive = false
+                    restoreBeepAfterListening()
                     if (isPaused || isDestroyed) {
                         postStatus("Paused")
                         return
@@ -194,9 +282,10 @@ class MarcoListener(
 
                 override fun onResults(results: Bundle?) {
                     isListeningActive = false
+                    restoreBeepAfterListening()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val bestMatch = matches?.firstOrNull()?.trim().orEmpty()
-                    if (bestMatch.isNotEmpty()) {
+                    if (bestMatch.isNotEmpty() && !isPaused && !isDestroyed) {
                         errorRetryCount = 0
                         postStatus("Thinking...")
                         postResult(bestMatch)
@@ -231,9 +320,37 @@ class MarcoListener(
         }, RETRY_TOKEN, delayMs)
     }
 
+    private fun startSystemListening(): Boolean {
+        if (speechRecognizer == null) {
+            initSystemRecognizer()
+        }
+        val recognizer = speechRecognizer ?: return false
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+
+        return try {
+            muteBeepForListening()
+            recognizer.cancel()
+            isListeningActive = true
+            postStatus(if (isOnlineAvailable()) "Listening (Online)..." else "Listening to you...")
+            recognizer.startListening(intent)
+            true
+        } catch (_: Exception) {
+            isListeningActive = false
+            restoreBeepAfterListening()
+            false
+        }
+    }
+
     private fun startVoskListening(): Boolean {
         if (!voskAvailable || voskModel == null) return false
         return try {
+            stopVoskService()
             val recClass = Class.forName("org.vosk.Recognizer")
             val recCtor = recClass.getConstructor(voskModel!!.javaClass, Float::class.javaPrimitiveType)
             val recognizer = recCtor.newInstance(voskModel, 16000.0f)
@@ -248,17 +365,23 @@ class MarcoListener(
                 when (method.name) {
                     "onPartialResult" -> {
                         val text = extractVoskText(args?.firstOrNull() as? String, "partial")
-                        if (text.isNotEmpty()) postStatus("Hearing you...")
+                        if (text.isNotEmpty() && !isPaused && !isDestroyed) {
+                            postStatus("Hearing you (Offline)...")
+                        }
                     }
                     "onResult", "onFinalResult" -> {
                         val text = extractVoskText(args?.firstOrNull() as? String, "text")
-                        if (text.isNotEmpty()) {
+                        if (text.isNotEmpty() && !isPaused && !isDestroyed) {
+                            isListeningActive = false
+                            stopVoskService()
                             errorRetryCount = 0
                             postStatus("Thinking...")
                             postResult(text)
                         }
                     }
                     "onError" -> {
+                        isListeningActive = false
+                        stopVoskService()
                         if (!isPaused && !isDestroyed) {
                             scheduleRetryAfterError()
                         }
@@ -273,10 +396,11 @@ class MarcoListener(
             startMethod.invoke(service, proxyListener)
             voskService = service
             isListeningActive = true
-            postStatus("Listening to you...")
+            postStatus("Listening (Offline)...")
             true
         } catch (_: Throwable) {
             voskService = null
+            isListeningActive = false
             false
         }
     }
@@ -308,36 +432,16 @@ class MarcoListener(
         isPaused = false
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
 
-        if (startVoskListening()) {
-            return
+        if (isOnlineAvailable()) {
+            if (startSystemListening()) return
+            if (startVoskListening()) return
+        } else {
+            if (startVoskListening()) return
+            if (startSystemListening()) return
         }
 
-        if (speechRecognizer == null) {
-            initSystemRecognizer()
-        }
-
-        val recognizer = speechRecognizer
-        if (recognizer == null) {
-            postStatus("Ready")
-            return
-        }
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-        }
-
-        try {
-            recognizer.cancel()
-            isListeningActive = true
-            postStatus("Listening to you...")
-            recognizer.startListening(intent)
-        } catch (_: Exception) {
-            isListeningActive = false
-            scheduleRetryAfterError()
-        }
+        postStatus("Ready")
+        scheduleRetryAfterError()
     }
 
     fun pauseListening() {
@@ -349,6 +453,8 @@ class MarcoListener(
             speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
         } catch (_: Exception) {
+        } finally {
+            restoreBeepAfterListening()
         }
         postStatus("Paused")
     }
@@ -363,6 +469,7 @@ class MarcoListener(
         } catch (_: Exception) {
         } finally {
             speechRecognizer = null
+            restoreBeepAfterListening()
         }
     }
 
@@ -370,4 +477,3 @@ class MarcoListener(
         private const val RETRY_TOKEN = "marco_listener_retry_token"
     }
 }
-
