@@ -1,17 +1,8 @@
 package com.marco.app
 
 import android.content.Context
-import android.content.Intent
-import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -26,9 +17,7 @@ class MarcoListener(
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private var speechRecognizer: SpeechRecognizer? = null
     private var isListeningActive = false
     private var isPaused = false
     private var isDestroyed = false
@@ -36,18 +25,13 @@ class MarcoListener(
     private var lastDispatchedText: String = ""
     private var lastDispatchedAt: Long = 0L
 
-    private var savedNotificationVol: Int? = null
-    private var savedSystemVol: Int? = null
-    private var beepSuppressed = false
-
     private var voskModel: Any? = null
     private var voskService: Any? = null
     private var voskAvailable = false
 
     init {
         initVoskIfAvailable()
-        initSystemRecognizer()
-        postStatus(if (voskAvailable) "Ready (Offline EN-US)" else "Ready")
+        postStatus(if (voskAvailable) "Ready (Offline EN-US)" else "Offline model not found")
     }
 
     private fun postStatus(status: String) {
@@ -69,73 +53,6 @@ class MarcoListener(
         lastDispatchedAt = now
 
         mainHandler.post { onResult(clean) }
-    }
-
-    private fun isOnlineAvailable(): Boolean {
-        return try {
-            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val network = cm.activeNetwork ?: return false
-                val caps = cm.getNetworkCapabilities(network) ?: return false
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            } else {
-                @Suppress("DEPRECATION")
-                val info = cm.activeNetworkInfo
-                @Suppress("DEPRECATION")
-                info != null && info.isConnected
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun muteBeepForListening() {
-        if (beepSuppressed) return
-        val am = audioManager ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                savedNotificationVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-                savedSystemVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
-                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
-                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
-            } else {
-                @Suppress("DEPRECATION")
-                am.setStreamMute(AudioManager.STREAM_NOTIFICATION, true)
-                @Suppress("DEPRECATION")
-                am.setStreamMute(AudioManager.STREAM_SYSTEM, true)
-            }
-            beepSuppressed = true
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun restoreBeepAfterListening() {
-        if (!beepSuppressed) return
-        val am = audioManager
-        try {
-            if (am != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    savedNotificationVol?.let { vol ->
-                        am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, vol, 0)
-                    }
-                    savedSystemVol?.let { vol ->
-                        am.setStreamVolume(AudioManager.STREAM_SYSTEM, vol, 0)
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    am.setStreamMute(AudioManager.STREAM_NOTIFICATION, false)
-                    @Suppress("DEPRECATION")
-                    am.setStreamMute(AudioManager.STREAM_SYSTEM, false)
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            savedNotificationVol = null
-            savedSystemVol = null
-            beepSuppressed = false
-        }
     }
 
     private fun findModelEntryInAssets(basePath: String): String? {
@@ -281,103 +198,17 @@ class MarcoListener(
         }
     }
 
-    private fun initSystemRecognizer() {
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) return
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    errorRetryCount = 0
-                    postStatus("Listening to you...")
-                }
-
-                override fun onBeginningOfSpeech() {
-                    postStatus("Hearing you...")
-                }
-
-                override fun onRmsChanged(rmsdB: Float) {}
-
-                override fun onBufferReceived(buffer: ByteArray?) {}
-
-                override fun onEndOfSpeech() {
-                    postStatus("Thinking...")
-                }
-
-                override fun onError(error: Int) {
-                    isListeningActive = false
-                    restoreBeepAfterListening()
-                    if (isPaused || isDestroyed) {
-                        postStatus("Paused")
-                        return
-                    }
-                    scheduleRetryAfterError()
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isListeningActive = false
-                    restoreBeepAfterListening()
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val bestMatch = matches?.firstOrNull()?.trim().orEmpty()
-                    if (bestMatch.isNotEmpty() && !isPaused && !isDestroyed) {
-                        errorRetryCount = 0
-                        postStatus("Thinking...")
-                        postResult(bestMatch)
-                    } else if (!isPaused && !isDestroyed) {
-                        scheduleRetryAfterError()
-                    }
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partial = matches?.firstOrNull()?.trim().orEmpty()
-                    if (partial.isNotEmpty()) {
-                        postStatus("Hearing you...")
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }
-    }
-
     private fun scheduleRetryAfterError() {
         if (isPaused || isDestroyed) return
         errorRetryCount = (errorRetryCount + 1).coerceAtMost(5)
         val delayMs = (1200L * errorRetryCount).coerceIn(1200L, 4500L)
-        postStatus(if (voskAvailable) "Listening (Offline EN-US)..." else "Listening to you...")
+        postStatus(if (voskAvailable) "Listening (Offline EN-US)..." else "Offline model not found")
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
         mainHandler.postDelayed({
             if (!isPaused && !isDestroyed && !isListeningActive) {
                 startListening()
             }
         }, RETRY_TOKEN, delayMs)
-    }
-
-    private fun startSystemListening(): Boolean {
-        if (speechRecognizer == null) {
-            initSystemRecognizer()
-        }
-        val recognizer = speechRecognizer ?: return false
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-        }
-
-        return try {
-            muteBeepForListening()
-            recognizer.cancel()
-            isListeningActive = true
-            postStatus(if (isOnlineAvailable()) "Listening (Online)..." else "Listening to you...")
-            recognizer.startListening(intent)
-            true
-        } catch (_: Exception) {
-            isListeningActive = false
-            restoreBeepAfterListening()
-            false
-        }
     }
 
     private fun startVoskListening(): Boolean {
@@ -465,15 +296,9 @@ class MarcoListener(
         isPaused = false
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
 
-        if (!isOnlineAvailable()) {
-            if (startVoskListening()) return
-            if (startSystemListening()) return
-        } else {
-            if (startSystemListening()) return
-            if (startVoskListening()) return
-        }
+        if (startVoskListening()) return
 
-        postStatus(if (!voskAvailable) "Offline EN-US model not found" else "Ready")
+        postStatus(if (!voskAvailable) "Offline model not found" else "Ready (Offline EN-US)")
         scheduleRetryAfterError()
     }
 
@@ -482,13 +307,6 @@ class MarcoListener(
         isListeningActive = false
         mainHandler.removeCallbacksAndMessages(RETRY_TOKEN)
         stopVoskService()
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {
-        } finally {
-            restoreBeepAfterListening()
-        }
         postStatus("Paused")
     }
 
@@ -497,13 +315,6 @@ class MarcoListener(
         isListeningActive = false
         mainHandler.removeCallbacksAndMessages(null)
         stopVoskService()
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        } finally {
-            speechRecognizer = null
-            restoreBeepAfterListening()
-        }
     }
 
     companion object {
