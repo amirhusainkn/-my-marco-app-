@@ -130,6 +130,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             )
+
+            checkMicAndListen()
         } catch (e: Exception) {
             statusText.text = "Startup issue: ${e.message}"
             addChatBubble("Startup error: ${e.localizedMessage ?: e.message}", isUser = false)
@@ -196,20 +198,20 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Checking local memory..."
 
             val reply = try {
-                val rawReply = handleMarcoFeaturesInput(this, userText)
-                if (rawReply.isBlank()) {
+                val rawReply = handleMarcoFeatureInput(this, userText)?.trim().orEmpty()
+                if (rawReply.isEmpty()) {
                     "Sir, is command ka koi jawab nahi mila."
                 } else {
                     rawReply
                 }
             } catch (_: SecurityException) {
-                "Sir, network state ki permission nahi mili hai."
+                "Sir, offline memory access mein permission issue aaya hai."
             } catch (e: Exception) {
                 "Reply error: ${e.localizedMessage ?: e.message}"
             }
 
             isProcessingCommand = false
-            sayAndShow(reply ?: "")
+            sayAndShow(reply)
         } catch (e: Exception) {
             isProcessingCommand = false
             statusText.text = "Reply error: ${e.message}"
