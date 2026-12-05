@@ -209,7 +209,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             isProcessingCommand = false
-            sayAndShow(reply)
+            sayAndShow(reply ?: "")
         } catch (e: Exception) {
             isProcessingCommand = false
             statusText.text = "Reply error: ${e.message}"
